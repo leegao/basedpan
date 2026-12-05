@@ -58,9 +58,12 @@ struct ReentryGuard {
 struct RealSyms {
   int (*open_fn)(const char *, int, ...) = nullptr;
   int (*open64_fn)(const char *, int, ...) = nullptr;
+  int (*openat_fn)(int, const char *, int, ...) = nullptr;
+  int (*openat64_fn)(int, const char *, int, ...) = nullptr;
   int (*close_fn)(int) = nullptr;
   int (*dup_fn)(int) = nullptr;
   int (*dup2_fn)(int, int) = nullptr;
+  int (*dup3_fn)(int, int, int) = nullptr;
   int (*fcntl_fn)(int, int, ...) = nullptr;
   int (*fcntl64_fn)(int, int, ...) = nullptr;
   int (*fstat_fn)(int, struct stat *) = nullptr;
@@ -80,9 +83,12 @@ RealSyms &realSyms() {
     RealSyms r{};
     r.open_fn = reinterpret_cast<int (*)(const char *, int, ...)>(dlsym(RTLD_NEXT, "open"));
     r.open64_fn = reinterpret_cast<int (*)(const char *, int, ...)>(dlsym(RTLD_NEXT, "open64"));
+    r.openat_fn = reinterpret_cast<int (*)(int, const char *, int, ...)>(dlsym(RTLD_NEXT, "openat"));
+    r.openat64_fn = reinterpret_cast<int (*)(int, const char *, int, ...)>(dlsym(RTLD_NEXT, "openat64"));
     r.close_fn = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "close"));
     r.dup_fn = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "dup"));
     r.dup2_fn = reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_NEXT, "dup2"));
+    r.dup3_fn = reinterpret_cast<int (*)(int, int, int)>(dlsym(RTLD_NEXT, "dup3"));
     r.fcntl_fn = reinterpret_cast<int (*)(int, int, ...)>(dlsym(RTLD_NEXT, "fcntl"));
     r.fcntl64_fn = reinterpret_cast<int (*)(int, int, ...)>(dlsym(RTLD_NEXT, "fcntl64"));
     r.fstat_fn = reinterpret_cast<int (*)(int, struct stat *)>(dlsym(RTLD_NEXT, "fstat"));
@@ -282,6 +288,51 @@ int open64(const char *pathname, int flags, ...) {
   return fn(pathname, flags, mode);
 }
 
+int openat(int dirfd, const char *pathname, int flags, ...) {
+  mode_t mode = 0;
+  if (flags & O_CREAT) {
+    va_list ap;
+    va_start(ap, flags);
+    mode = static_cast<mode_t>(va_arg(ap, unsigned int));
+    va_end(ap);
+  }
+  auto &r = realSyms();
+  if (g_reentry_depth > 0) return r.openat_fn(dirfd, pathname, flags, mode);
+  auto &b = backend();
+  if (b.isVirtualPath(pathname)) {
+    ReentryGuard guard;
+    b.ensureInit();
+    if (b.mode == PreloadMode::kKbaseAdapter && b.adapter) {
+      return b.adapter->openDrm(pathname, flags, mode);
+    }
+    return b.panthor_ops->open_drm(pathname, flags, mode);
+  }
+  return r.openat_fn(dirfd, pathname, flags, mode);
+}
+
+int openat64(int dirfd, const char *pathname, int flags, ...) {
+  mode_t mode = 0;
+  if (flags & O_CREAT) {
+    va_list ap;
+    va_start(ap, flags);
+    mode = static_cast<mode_t>(va_arg(ap, unsigned int));
+    va_end(ap);
+  }
+  auto &r = realSyms();
+  auto fn = r.openat64_fn ? r.openat64_fn : r.openat_fn;
+  if (g_reentry_depth > 0) return fn(dirfd, pathname, flags, mode);
+  auto &b = backend();
+  if (b.isVirtualPath(pathname)) {
+    ReentryGuard guard;
+    b.ensureInit();
+    if (b.mode == PreloadMode::kKbaseAdapter && b.adapter) {
+      return b.adapter->openDrm(pathname, flags, mode);
+    }
+    return b.panthor_ops->open_drm(pathname, flags, mode);
+  }
+  return fn(dirfd, pathname, flags, mode);
+}
+
 int close(int fd) {
   auto &r = realSyms();
   if (g_reentry_depth > 0 || fd < 20000) return r.close_fn(fd);
@@ -316,6 +367,18 @@ int dup2(int oldfd, int newfd) {
     return b.panthor_ops->dup_drm(oldfd);
   }
   return r.dup2_fn(oldfd, newfd);
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+  auto &r = realSyms();
+  if (g_reentry_depth > 0 || oldfd < 20000) return r.dup3_fn(oldfd, newfd, flags);
+  auto &b = backend();
+  if (b.isVirtualFd(oldfd)) {
+    ReentryGuard guard;
+    if (b.mode == PreloadMode::kKbaseAdapter && b.adapter) return b.adapter->dupDrm(oldfd);
+    return b.panthor_ops->dup_drm(oldfd);
+  }
+  return r.dup3_fn(oldfd, newfd, flags);
 }
 
 int fcntl(int fd, int cmd, ...) {
@@ -499,9 +562,21 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
   auto &r = realSyms();
   if (g_reentry_depth > 0) return r.poll_fn(fds, nfds, timeout);
   auto &b = backend();
-  if (fds && nfds == 1 && b.isVirtualFd(fds[0].fd)) {
-    ReentryGuard guard;
-    return b.panthor_ops->poll_drm(fds, nfds, timeout);
+  if (fds && nfds >= 1) {
+    bool any_virtual = false;
+    for (nfds_t i = 0; i < nfds; ++i) {
+      if (b.isVirtualFd(fds[i].fd)) {
+        any_virtual = true;
+        break;
+      }
+    }
+    if (any_virtual) {
+      ReentryGuard guard;
+      if (b.mode == PreloadMode::kKbaseAdapter && b.adapter) {
+        return b.adapter->pollDrm(fds, nfds, timeout);
+      }
+      return b.panthor_ops->poll_drm(fds, nfds, timeout);
+    }
   }
   return r.poll_fn(fds, nfds, timeout);
 }

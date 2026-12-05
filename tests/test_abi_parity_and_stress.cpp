@@ -138,7 +138,7 @@ void testGapsAtoEOnProfile(const char *prof_name, const MaliKbaseBackendOps *rea
   CHECK(adapter.ioctlDrm(fd, DRM_IOCTL_PANTHOR_VM_CREATE, &vc2) == 0);
   CHECK(adapter.distinctVmMaliFdCount() >= 2U);
   if (adapter.identityArenaBase() != 0ULL) {
-    CHECK(vc1.user_va_range <= adapter.identityArenaBase() + (64ULL << 30));
+    CHECK(vc1.user_va_range <= (1ULL << 48));
   }
 
   // Allocate BO on VM1 inside identity arena [4 GiB, 68 GiB) and BO on VM2.
@@ -167,8 +167,9 @@ void testGapsAtoEOnProfile(const char *prof_name, const MaliKbaseBackendOps *rea
   CHECK(adapter.memAliasCalls() >= 1U);
   CHECK(spy.mem_alias_ioctls >= 1U);
   if (adapter.identityArenaBase() != 0ULL) {
-    CHECK(spy.fixed_mmap_attempts >= 1U);
-    CHECK(spy.last_fixed_mmap_addr == 0x110000000ULL);
+    CHECK(spy.fixed_mmap_attempts == 0U);
+    CHECK(spy.last_fixed_mmap_addr == 0ULL);
+  CHECK(adapter.fixedVaAllocCount() >= 1U);
   }
 
   // Bind BO2 on VM2 -> verify VM2's distinct mali_fd actually received a MEM_ALLOC!

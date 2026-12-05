@@ -825,9 +825,15 @@ struct kbase_ioctl_context_priority_check {
    _IOWR(KBASE_IOCTL_TYPE, 54, struct kbase_ioctl_context_priority_check)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_1_18)
-struct kbase_ioctl_read_user_page {
-   __u32 offset;
-   __u32 val;
+union kbase_ioctl_read_user_page {
+   struct {
+      __u32 offset;
+      __u32 padding;
+   } in;
+   struct {
+      __u32 val_lo;
+      __u32 val_hi;
+   } out;
 };
 
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_56 \
@@ -840,7 +846,7 @@ struct kbase_ioctl_read_user_page {
 #define KBASE_IOCTL_MEM_ALLOC_EX \
    _IOWR(KBASE_IOCTL_TYPE, 59, union kbase_ioctl_mem_alloc_ex)
 #define KBASE_IOCTL_READ_USER_PAGE \
-   _IOWR(KBASE_IOCTL_TYPE, 60, struct kbase_ioctl_read_user_page)
+   _IOWR(KBASE_IOCTL_TYPE, 60, union kbase_ioctl_read_user_page)
 
 #ifdef __cplusplus
 }

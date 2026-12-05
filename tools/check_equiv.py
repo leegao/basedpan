@@ -4,7 +4,8 @@
 Verifies that:
   Path 1: panvk -> panthor_emu -> OutputTrace_P
   Path 2: panvk -> panthor2kbase(v, kappa) -> kbase_emu -> OutputTrace_K
-satisfy the quotiented simulation relation R_{Q(v, kappa)}.
+satisfy the quotiented simulation relation R_{Q(v, kappa)}, including multi-stage
+SPD_0..SPD_3 shader binaries and multi-interval BO bindings (2x ringbuffers / partial maps).
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import z3
 
@@ -32,12 +34,32 @@ def parse_hex(v: str) -> int:
     return int(v, 16)
 
 
+def collect_va_intervals(events: List[Dict]) -> Dict[int, List[Tuple[int, int]]]:
+    """Collects all (gpu_va, size_bytes) intervals per logical_bo_id without overwriting."""
+    by_bo: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+    for e in events:
+        if e["event"] == "va_bind":
+            iv = (parse_hex(e["gpu_va"]), int(e["size_bytes"]))
+            by_bo[e["logical_bo_id"]].append(iv)
+    return dict(by_bo)
+
+
+def find_bo_interval(
+    va_map: Dict[int, List[Tuple[int, int]]], addr: int
+) -> Optional[Tuple[int, int]]:
+    for bid, intervals in va_map.items():
+        for iv_idx, (base, sz) in enumerate(intervals):
+            if base <= addr < base + sz:
+                return bid, iv_idx
+    return None
+
+
 def check_equivalence(panthor_trace: Path, kbase_trace: Path, verbose: bool = True) -> Tuple[bool, str]:
     ev_p = load_jsonl(panthor_trace)
     ev_k = load_jsonl(kbase_trace)
 
-    va_p = {e["logical_bo_id"]: (parse_hex(e["gpu_va"]), e["size_bytes"]) for e in ev_p if e["event"] == "va_bind"}
-    va_k = {e["logical_bo_id"]: (parse_hex(e["gpu_va"]), e["size_bytes"]) for e in ev_k if e["event"] == "va_bind"}
+    va_p = collect_va_intervals(ev_p)
+    va_k = collect_va_intervals(ev_k)
 
     disp_p = [e for e in ev_p if e["event"] == "dispatch"]
     disp_k = [e for e in ev_k if e["event"] == "dispatch"]
@@ -45,28 +67,43 @@ def check_equivalence(panthor_trace: Path, kbase_trace: Path, verbose: bool = Tr
     if len(disp_p) != len(disp_k):
         return False, f"Dispatch count mismatch: panthor={len(disp_p)} vs kbase={len(disp_k)}"
 
-    # Build Z3 symbolic VA alpha-renaming constraints:
-    # For each logical BO i, delta_i = va_K(i) - va_P(i) (mod 2^64).
-    # Verify that every bound BO has identical size and that every dispatch pointer
-    # (srdt_va, spd_va, fbd_va, shader_va) transforms consistently under alpha.
     solver = z3.Solver()
-    deltas: Dict[int, z3.BitVecRef] = {}
-    for bo_id, (base_p, sz_p) in va_p.items():
+    deltas: Dict[Tuple[int, int], z3.BitVecRef] = {}
+    total_intervals = 0
+    for bo_id, ivs_p in va_p.items():
         if bo_id not in va_k:
             return False, f"Logical BO {bo_id} bound in Panthor trace but missing in Kbase trace"
-        base_k, sz_k = va_k[bo_id]
-        if sz_p != sz_k:
-            return False, f"Logical BO {bo_id} size mismatch: panthor={sz_p} vs kbase={sz_k}"
-        d = z3.BitVec(f"delta_bo_{bo_id}", 64)
-        deltas[bo_id] = d
-        solver.add(z3.BitVecVal(base_p, 64) + d == z3.BitVecVal(base_k, 64))
+        ivs_k = va_k[bo_id]
+        if len(ivs_p) != len(ivs_k):
+            return False, (
+                f"Logical BO {bo_id} interval count mismatch: "
+                f"panthor={len(ivs_p)} vs kbase={len(ivs_k)}"
+            )
+        for iv_idx, ((base_p, sz_p), (base_k, sz_k)) in enumerate(zip(ivs_p, ivs_k)):
+            if sz_p != sz_k:
+                return False, (
+                    f"Logical BO {bo_id} interval #{iv_idx} size mismatch: "
+                    f"panthor={sz_p} vs kbase={sz_k}"
+                )
+            d = z3.BitVec(f"delta_bo_{bo_id}_iv_{iv_idx}", 64)
+            deltas[(bo_id, iv_idx)] = d
+            solver.add(z3.BitVecVal(base_p, 64) + d == z3.BitVecVal(base_k, 64))
+            total_intervals += 1
 
-    def find_bo(va_map: Dict[int, Tuple[int, int]], addr: int) -> int | None:
-        for bid, (base, sz) in va_map.items():
-            if base <= addr < base + sz:
-                return bid
+    def check_va_pair(label: str, vp: int, vk: int) -> Optional[str]:
+        if vp == 0 and vk == 0:
+            return None
+        loc_p = find_bo_interval(va_p, vp)
+        loc_k = find_bo_interval(va_k, vk)
+        if loc_p is None or loc_p != loc_k:
+            return (
+                f"{label} maps to different logical BO/interval: "
+                f"panthor={loc_p} (0x{vp:x}) vs kbase={loc_k} (0x{vk:x})"
+            )
+        solver.add(z3.BitVecVal(vp, 64) + deltas[loc_p] == z3.BitVecVal(vk, 64))
         return None
 
+    total_stages_checked = 0
     for idx, (dp, dk) in enumerate(zip(disp_p, disp_k)):
         if dp["opcode"] != dk["opcode"]:
             return False, f"Dispatch #{idx} opcode mismatch: panthor={dp['opcode']} vs kbase={dk['opcode']}"
@@ -80,29 +117,47 @@ def check_equivalence(panthor_trace: Path, kbase_trace: Path, verbose: bool = Tr
                 f"panthor={dp['shader_isa_sha256']} vs kbase={dk['shader_isa_sha256']}"
             )
 
-        # Verify VA alpha-renaming for every non-zero descriptor VA.
         for field in ("srdt_va", "spd_va", "fbd_va", "shader_va"):
-            vp = parse_hex(dp[field])
-            vk = parse_hex(dk[field])
-            if vp == 0 and vk == 0:
-                continue
-            bid_p = find_bo(va_p, vp)
-            bid_k = find_bo(va_k, vk)
-            if bid_p is None or bid_p != bid_k:
+            err = check_va_pair(f"Dispatch #{idx} field {field}", parse_hex(dp[field]), parse_hex(dk[field]))
+            if err:
+                return False, err
+
+        stages_p = dp.get("stages", [])
+        stages_k = dk.get("stages", [])
+        if len(stages_p) != len(stages_k):
+            return False, (
+                f"Dispatch #{idx} active SPD stage count mismatch: "
+                f"panthor={len(stages_p)} vs kbase={len(stages_k)}"
+            )
+        for s_idx, (sp, sk) in enumerate(zip(stages_p, stages_k)):
+            if sp["shader_size"] != sk["shader_size"]:
                 return False, (
-                    f"Dispatch #{idx} field {field} maps to different logical BOs: "
-                    f"panthor_bo={bid_p} (0x{vp:x}) vs kbase_bo={bid_k} (0x{vk:x})"
+                    f"Dispatch #{idx} stage #{s_idx} (r{sp['reg']}) shader_size mismatch: "
+                    f"panthor={sp['shader_size']} vs kbase={sk['shader_size']}"
                 )
-            solver.add(z3.BitVecVal(vp, 64) + deltas[bid_p] == z3.BitVecVal(vk, 64))
+            if sp["shader_isa_sha256"] != sk["shader_isa_sha256"]:
+                return False, (
+                    f"Dispatch #{idx} stage #{s_idx} (r{sp['reg']}) Valhall ISA SHA-256 mismatch: "
+                    f"panthor={sp['shader_isa_sha256']} vs kbase={sk['shader_isa_sha256']}"
+                )
+            for sfield in ("spd_va", "shader_va"):
+                err = check_va_pair(
+                    f"Dispatch #{idx} stage #{s_idx} {sfield}",
+                    parse_hex(sp[sfield]),
+                    parse_hex(sk[sfield]),
+                )
+                if err:
+                    return False, err
+            total_stages_checked += 1
 
     res = solver.check()
     if res != z3.sat:
         return False, f"Z3 VA alpha-renaming UNSAT: {solver.unsat_core()}"
 
     summary = (
-        f"EQUIVALENT (Z3 SAT): {len(disp_p)} shader dispatches matched bit-exact "
-        f"(opcode, wg, shader_size, Valhall ISA SHA-256) under bijective VA alpha-renaming "
-        f"across {len(va_p)} logical BOs."
+        f"EQUIVALENT (Z3 SAT): {len(disp_p)} shader dispatches ({total_stages_checked} SPD stages) "
+        f"matched bit-exact under bijective VA alpha-renaming across "
+        f"{len(va_p)} logical BOs ({total_intervals} VA intervals)."
     )
     if verbose:
         print(summary)

@@ -44,7 +44,6 @@ uint64_t extractSpdFromDcd(uint64_t dcd_va, ValhallReadMemFn read_fn, void *ud) 
 uint64_t extractSpdFromFbd(uint64_t fbd_va, ValhallReadMemFn read_fn, void *ud) {
   const uint64_t aligned_fbd = fbd_va & ~0x3FULL;
   if (aligned_fbd == 0ULL || !read_fn) return 0ULL;
-  /* FBD Frame Shader DCD pointer is at byte offset 56 (word 14) in v11.xml. */
   uint64_t dcd_va = 0ULL;
   if (read_fn(aligned_fbd + 56ULL, &dcd_va, sizeof(dcd_va), ud) && dcd_va != 0ULL) {
     uint64_t spd_va = extractSpdFromDcd(dcd_va, read_fn, ud);
@@ -85,8 +84,6 @@ bool valhall_extract_spd_shader(uint64_t spd_va, ValhallReadMemFn read_fn, void 
       for (size_t off = 0; off < kMaxScanBytes; off += 8U) {
         uint64_t instr = 0;
         if (!read_fn(binary_va + off, &instr, sizeof(instr), user_data)) break;
-        /* Stop on zero-padding tail (after at least 1 insn) so shader length never
-         * depends on BO size or adjacent mmap layout. */
         if (instr == 0ULL && !isa.empty()) break;
         const auto *p = reinterpret_cast<const uint8_t *>(&instr);
         isa.insert(isa.end(), p, p + 8U);
@@ -144,7 +141,6 @@ void valhall_populate_dispatch_record(const struct csffw_emu_state *st,
   out->spd_va = info->spd_va;
   out->fbd_va = info->fbd_va;
 
-  /* Resolve SRDT across v11 SRT_0..SRT_3 (PanVK uses SRT_0=r0:r1, DDK/tests use SRT_3=r6:r7). */
   if (out->srdt_va == 0ULL && st) {
     static constexpr uint32_t kSrtRegs[4] = {0U, 2U, 4U, 6U};
     for (uint32_t r : kSrtRegs) {
@@ -156,60 +152,72 @@ void valhall_populate_dispatch_record(const struct csffw_emu_state *st,
     }
   }
 
-  /* Build candidate SPD VA list according to opcode and v11 register conventions:
-   *  - RUN_COMPUTE / RUN_COMPUTE_INDIRECT: info->spd_va (r22:r23), then SPD_0 (r16:r17), SPD_1 (r18:r19), SPD_2 (r20:r21)
-   *  - RUN_IDVS: SPD_0 (r16:r17, vertex/position), SPD_1 (r18:r19, varying), SPD_2 (r20:r21, fragment), info->spd_va (r22:r23)
-   *  - RUN_FRAGMENT / RUN_FULLSCREEN: FBD -> Frame Shader DCD -> SPD, then SPD_2 (r20:r21), info->spd_va (r22:r23), SPD_0 (r16:r17)
-   */
-  uint64_t candidates[6] = {0};
+  struct SpdCandidate {
+    uint32_t reg_index;
+    uint64_t va;
+  };
+  SpdCandidate candidates[6]{};
   size_t num_cand = 0;
-  auto pushCand = [&](uint64_t va) {
+  auto pushCand = [&](uint32_t reg_idx, uint64_t va) {
     if (va == 0ULL || num_cand >= 6U) return;
     for (size_t i = 0; i < num_cand; ++i) {
-      if (candidates[i] == va) return;
+      if (candidates[i].va == va) return;
     }
-    candidates[num_cand++] = va;
+    candidates[num_cand++] = SpdCandidate{reg_idx, va};
   };
 
   if (info->opcode == 0x06U) {
-    /* RUN_IDVS: Position/Vertex SPD is in SPD_0 (r16:r17), Varying in SPD_1, Fragment in SPD_2. */
+    /* RUN_IDVS: record all active SPD_0..SPD_3 stages (position, varying, fragment, aux). */
     if (st) {
-      pushCand(readCsfReg64(st, 16U));
-      pushCand(readCsfReg64(st, 18U));
-      pushCand(readCsfReg64(st, 20U));
+      pushCand(16U, readCsfReg64(st, 16U));
+      pushCand(18U, readCsfReg64(st, 18U));
+      pushCand(20U, readCsfReg64(st, 20U));
     }
-    pushCand(info->spd_va);
+    pushCand(22U, info->spd_va);
   } else if (info->opcode == 0x07U || info->opcode == 0x08U) {
-    /* RUN_FRAGMENT / RUN_FULLSCREEN: walk FBD -> Frame Shader DCD -> SPD first. */
     if (out->fbd_va != 0ULL) {
-      pushCand(extractSpdFromFbd(out->fbd_va, read_fn, user_data));
+      pushCand(40U, extractSpdFromFbd(out->fbd_va, read_fn, user_data));
     }
     if (st) {
-      pushCand(readCsfReg64(st, 20U));
-      pushCand(readCsfReg64(st, 16U));
+      pushCand(20U, readCsfReg64(st, 20U));
+      pushCand(16U, readCsfReg64(st, 16U));
     }
-    pushCand(info->spd_va);
+    pushCand(22U, info->spd_va);
   } else {
-    /* RUN_COMPUTE (0x04) / RUN_COMPUTE_INDIRECT (0x2C): check r22:r23 then PanVK SPD_0/SPD_1. */
-    pushCand(info->spd_va);
+    pushCand(22U, info->spd_va);
     if (st) {
-      pushCand(readCsfReg64(st, 16U));
-      pushCand(readCsfReg64(st, 18U));
-      pushCand(readCsfReg64(st, 20U));
+      pushCand(16U, readCsfReg64(st, 16U));
+      pushCand(18U, readCsfReg64(st, 18U));
+      pushCand(20U, readCsfReg64(st, 20U));
     }
   }
 
+  bool primary_set = false;
   for (size_t i = 0; i < num_cand; ++i) {
     ValhallSpdResult res{};
-    if (valhall_extract_spd_shader(candidates[i], read_fn, user_data, &res) && res.valid) {
-      out->spd_va = res.spd_va;
-      out->shader_va = res.shader_va;
-      out->shader_size_bytes = res.shader_size_bytes;
-      if (res.wg_x) out->wg_x = res.wg_x;
-      if (res.wg_y) out->wg_y = res.wg_y;
-      if (res.wg_z) out->wg_z = res.wg_z;
-      std::memcpy(out->shader_isa_sha256, res.shader_isa_sha256, sizeof(out->shader_isa_sha256));
-      break;
+    if (valhall_extract_spd_shader(candidates[i].va, read_fn, user_data, &res) && res.valid) {
+      if (!primary_set) {
+        out->spd_va = res.spd_va;
+        out->shader_va = res.shader_va;
+        out->shader_size_bytes = res.shader_size_bytes;
+        if (res.wg_x) out->wg_x = res.wg_x;
+        if (res.wg_y) out->wg_y = res.wg_y;
+        if (res.wg_z) out->wg_z = res.wg_z;
+        std::memcpy(out->shader_isa_sha256, res.shader_isa_sha256, sizeof(out->shader_isa_sha256));
+        primary_set = true;
+      }
+      if (out->stage_count < 4U) {
+        auto &stg = out->stages[out->stage_count++];
+        stg.reg_index = candidates[i].reg_index;
+        stg.spd_va = res.spd_va;
+        stg.shader_va = res.shader_va;
+        stg.shader_size_bytes = res.shader_size_bytes;
+        std::memcpy(stg.shader_isa_sha256, res.shader_isa_sha256, sizeof(stg.shader_isa_sha256));
+      }
+      /* For single-stage compute dispatches, stop after the primary SPD. */
+      if (info->opcode != 0x06U && info->opcode != 0x07U && info->opcode != 0x08U) {
+        break;
+      }
     }
   }
 }

@@ -263,7 +263,7 @@ void testAdapterRemediations(const std::string &stub_path) {
 
   panthor2kbase::PanthorToKbaseAdapter adapter(*cfg, kops, nullptr);
   /* G-01: Verify PROT_NONE identity arena reserved at 4 GiB */
-  CHECK(adapter.identityArenaBase() == 0x100000000ULL);
+  CHECK(adapter.fixedVaZoneBase() == 0x800200000000ULL);
 
   int fd = adapter.openDrm("/dev/dri/renderD128", 2, 0);
   CHECK(fd >= 30000);
@@ -275,7 +275,7 @@ void testAdapterRemediations(const std::string &stub_path) {
   dq.size = sizeof(ginfo);
   dq.pointer = reinterpret_cast<uintptr_t>(&ginfo);
   CHECK(adapter.ioctlDrm(fd, DRM_IOCTL_PANTHOR_DEV_QUERY, &dq) == 0);
-  CHECK((ginfo.mmu_features & 0xFFU) == 42U);
+  CHECK((ginfo.mmu_features & 0xFFU) == 48U);
 
   /* G-04: Multi-VM isolation opens distinct /dev/mali0 FDs */
   struct drm_panthor_vm_create vc1{};

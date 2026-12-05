@@ -17,6 +17,15 @@ typedef enum OutputDispatchKind {
   OUTPUT_DISPATCH_COMPUTE_INDIRECT = 0x29,
 } OutputDispatchKind;
 
+/** Single shader stage extracted from SPD_0..SPD_3 or FBD (for multi-stage IDVS). */
+typedef struct OutputShaderStage {
+  uint32_t reg_index;
+  uint64_t spd_va;
+  uint64_t shader_va;
+  uint32_t shader_size_bytes;
+  char shader_isa_sha256[65];
+} OutputShaderStage;
+
 /** Canonical shader dispatch record emitted by both panthor_emu and kbase_emu. */
 typedef struct OutputShaderDispatchRecord {
   uint64_t seq_id;
@@ -34,6 +43,8 @@ typedef struct OutputShaderDispatchRecord {
   uint64_t shader_va;
   uint32_t shader_size_bytes;
   char shader_isa_sha256[65];
+  uint32_t stage_count;
+  OutputShaderStage stages[4];
 } OutputShaderDispatchRecord;
 
 /** Observable VA-to-allocation binding recorded for VA alpha-renaming verification. */

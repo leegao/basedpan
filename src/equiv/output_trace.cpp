@@ -124,14 +124,14 @@ void output_trace_record_va_binding(OutputTraceRecorder *rec, const OutputVaBind
 
 void output_trace_record_dispatch(OutputTraceRecorder *rec, const OutputShaderDispatchRecord *d) {
   if (!rec || !d) return;
-  char buf[640];
+  char head[640];
   std::snprintf(
-      buf, sizeof(buf),
+      head, sizeof(head),
       "{\"event\":\"dispatch\",\"seq_id\":%llu,\"group_id\":%u,\"queue_index\":%u,"
       "\"opcode\":%u,\"raw_insn\":\"0x%016llx\",\"wg\":[%u,%u,%u],"
       "\"task_cfg\":%u,\"srdt_va\":\"0x%llx\",\"spd_va\":\"0x%llx\","
       "\"fbd_va\":\"0x%llx\",\"shader_va\":\"0x%llx\",\"shader_size\":%u,"
-      "\"shader_isa_sha256\":\"%s\"}",
+      "\"shader_isa_sha256\":\"%s\",\"stages\":[",
       static_cast<unsigned long long>(d->seq_id), d->group_id, d->queue_index,
       static_cast<unsigned>(d->opcode), static_cast<unsigned long long>(d->raw_insn),
       d->wg_x, d->wg_y, d->wg_z, d->task_axis_or_cfg,
@@ -140,8 +140,23 @@ void output_trace_record_dispatch(OutputTraceRecorder *rec, const OutputShaderDi
       static_cast<unsigned long long>(d->fbd_va),
       static_cast<unsigned long long>(d->shader_va),
       d->shader_size_bytes, d->shader_isa_sha256);
+  std::string line(head);
+  const uint32_t sc = (d->stage_count <= 4U) ? d->stage_count : 4U;
+  for (uint32_t i = 0; i < sc; ++i) {
+    char sbuf[320];
+    std::snprintf(
+        sbuf, sizeof(sbuf),
+        "%s{\"reg\":%u,\"spd_va\":\"0x%llx\",\"shader_va\":\"0x%llx\","
+        "\"shader_size\":%u,\"shader_isa_sha256\":\"%s\"}",
+        (i > 0U ? "," : ""), d->stages[i].reg_index,
+        static_cast<unsigned long long>(d->stages[i].spd_va),
+        static_cast<unsigned long long>(d->stages[i].shader_va),
+        d->stages[i].shader_size_bytes, d->stages[i].shader_isa_sha256);
+    line += sbuf;
+  }
+  line += "]}";
   std::lock_guard<std::mutex> lk(rec->mu);
-  rec->lines.emplace_back(buf);
+  rec->lines.push_back(std::move(line));
 }
 
 void output_trace_record_sync(OutputTraceRecorder *rec, uint32_t group_id, uint32_t queue_index,

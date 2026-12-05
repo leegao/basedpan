@@ -124,7 +124,7 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
             ),
             invariants=(
                 "Multi-VM isolation: Phi_vm maps each vm_id -> dedicated /dev/mali0 FD (G-04)",
-                "Hybrid VA arena: va_bits=42 reserves [4 GiB, 2 TiB) PROT_NONE for NOEXEC SAME_VA identity (G-01/G-03)",
+                "Hybrid VA arena: va_bits=42 reserves [2^47 + 8 GiB, 2^48) FIXED_VA_ZONE PROT_NONE for NOEXEC SAME_VA identity (G-01/G-03)",
             ),
         ),
         TranslationRule(
@@ -154,7 +154,7 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
                 "(panthor_drv.c:1054), record metadata only, and NEVER allocate BASE_MEM_FIXABLE "
                 "(mutually exclusive with BASE_MEM_FIXED per mali_kbase_core_linux.c:1020-1024). "
                 "Pre-bind mmap() uses a staging memfd_create mapping; Kbase allocation occurs at VM_BIND "
-                "(SAME_VA inside [4 GiB, 2 TiB) for NOEXEC; EXEC_FIXED_VA +0x8001_0000_0000 for PROT_GPU_EX). "
+                "(SAME_VA inside [2^47 + 8 GiB, 2^48) FIXED_VA_ZONE for NOEXEC; EXEC_FIXED_VA +0x8001_0000_0000 for PROT_GPU_EX). "
                 "Exportable PRIME BOs use memfd/dma_heap + KBASE_IOCTL_MEM_IMPORT(UMM) (G-05)."
             ),
             body=Seq(
@@ -190,7 +190,7 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
             doc=(
                 "Bind/unbind Panthor BO ranges (MAP, UNMAP, SYNC_ONLY, OP_MAP_SPARSE) without mesa_overlay. "
                 "Enforces VM_BIND_ASYNC sync checks (panthor_drm.h:645,686), Hybrid SAME_VA identity for NOEXEC, "
-                "EXEC_FIXED_VA (+0x8001_0000_0000) for PROT_GPU_EX, atomic MAP_FIXED staging swap, and partial-unmap tracking."
+                "EXEC_FIXED_VA (+0x8001_0000_0000) for PROT_GPU_EX, bidirectional shadow-diff staging sync (zero MAP_FIXED), and partial-unmap tracking."
             ),
             body=Seq(
                 (

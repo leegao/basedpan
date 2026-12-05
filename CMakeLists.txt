@@ -58,6 +58,10 @@ target_compile_options(panthor_emu PRIVATE -Wall -Wextra)
 add_library(panthor2kbase_adapter STATIC
   src/adapter/csf_normalizer.cpp
   src/adapter/va_mapper.cpp
+  src/adapter/vm_manager.cpp
+  src/adapter/bo_manager.cpp
+  src/adapter/syncobj_scheduler.cpp
+  src/adapter/csg_manager.cpp
   src/adapter/panthor_adapter.cpp
   "${GEN_CPP}"
 )
@@ -235,4 +239,37 @@ target_link_libraries(test_abi_parity_and_stress PRIVATE panthor_emu panthor2kba
 target_compile_options(test_abi_parity_and_stress PRIVATE -Wall -Wextra)
 add_test(NAME abi_parity_and_mt_stress
   COMMAND test_abi_parity_and_stress "${KBASE_STUB_SO}"
+)
+
+# M5.5 Pre-Silicon Hardening (V3-01..V3-13): strict Husky spy + panthor_emu + preload + spec parity
+add_executable(test_m55_pre_silicon tests/test_m55_pre_silicon.cpp)
+target_include_directories(test_m55_pre_silicon PRIVATE
+  "${CMAKE_SOURCE_DIR}/include"
+  "${GEN_DIR}"
+  "${PANTHOR_UAPI_DIR}"
+  "${LIBDRM_INCLUDE_DIRS}"
+  "${CMAKE_SOURCE_DIR}/include/bionic_runtime"
+  "${CMAKE_SOURCE_DIR}/src/csf_emu"
+  "${CMAKE_SOURCE_DIR}/include/mali_kbase_abi"
+)
+target_link_libraries(test_m55_pre_silicon PRIVATE panthor_emu panthor2kbase_adapter dl pthread)
+target_compile_options(test_m55_pre_silicon PRIVATE -Wall -Wextra)
+
+add_test(NAME m55_pre_silicon_hardening
+  COMMAND test_m55_pre_silicon "${KBASE_STUB_SO}"
+)
+add_test(NAME m55_preload_syscalls_path1_panthor_emu
+  COMMAND test_m55_pre_silicon --preload-syscalls
+)
+set_tests_properties(m55_preload_syscalls_path1_panthor_emu PROPERTIES
+  ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=panthor_emu"
+)
+add_test(NAME m55_preload_syscalls_path2_kbase_adapter
+  COMMAND test_m55_pre_silicon --preload-syscalls
+)
+set_tests_properties(m55_preload_syscalls_path2_kbase_adapter PROPERTIES
+  ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=kbase_adapter;PANTHOR_KBASE_STUB_SO=${KBASE_STUB_SO};PANTHOR_KBASE_PROFILE=husky_r54p1_v1_38"
+)
+add_test(NAME m55_spec_header_abi_parity
+  COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/test_spec_header_parity.py" $<TARGET_FILE:test_m55_pre_silicon>
 )

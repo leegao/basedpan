@@ -12,6 +12,7 @@
 #include "lifted_csffw.h"
 #include "mali_kbase_backend_abi.h"
 #include "panthor2kbase/output_trace.h"
+#include "panthor2kbase/valhall_desc.h"
 #include "panthor2kbase/panthor_adapter.h"
 #include "panthor2kbase/panthor_backend_abi.h"
 #include "panthor2kbase_spec_gen.hpp"
@@ -66,44 +67,23 @@ struct KbaseHookCtx {
   uint64_t seq = 0;
 };
 
+bool kbaseDiffReadMemCb(uint64_t gpu_va, void *dst, size_t len, void *ud) {
+  auto *st = static_cast<const struct csffw_emu_state *>(ud);
+  if (!st || !st->translate_va_fn || !dst || len == 0U) return false;
+  const void *src = st->translate_va_fn(gpu_va, len, st->translate_va_user);
+  if (!src) return false;
+  std::memcpy(dst, src, len);
+  return true;
+}
+
 void kbaseGpuRunHook(struct csffw_emu_state *st, const MaliCsfGpuRunInfo *info, void *ud) {
   auto *ctx = static_cast<KbaseHookCtx *>(ud);
   if (!ctx || !ctx->rec || !info) return;
   OutputShaderDispatchRecord rec{};
-  rec.seq_id = ++ctx->seq;
-  rec.group_id = 1;
-  rec.queue_index = 0;
-  rec.opcode = info->opcode;
-  rec.raw_insn = info->insn;
-  rec.wg_x = info->wg_x ? info->wg_x : 1U;
-  rec.wg_y = info->wg_y ? info->wg_y : 1U;
-  rec.wg_z = info->wg_z ? info->wg_z : 1U;
-  rec.task_axis_or_cfg = info->r33_task_axis_or_cfg;
-  rec.srdt_va = info->srdt_va;
-  rec.spd_va = info->spd_va;
-  rec.fbd_va = info->fbd_va;
-  std::strcpy(rec.shader_isa_sha256, "0000000000000000000000000000000000000000000000000000000000000000");
-  if (info->spd_va && st && st->translate_va_fn) {
-    if (const auto *spd = static_cast<const ValhallSpd *>(
-            st->translate_va_fn(info->spd_va, sizeof(ValhallSpd), st->translate_va_user))) {
-      rec.shader_va = spd->shader_va;
-      rec.shader_size_bytes = spd->shader_size;
-      if (spd->workgroup_x) rec.wg_x = spd->workgroup_x;
-      if (spd->workgroup_y) rec.wg_y = spd->workgroup_y;
-      if (spd->workgroup_z) rec.wg_z = spd->workgroup_z;
-      if (spd->shader_va && spd->shader_size) {
-        if (const auto *isa = static_cast<const uint8_t *>(
-                st->translate_va_fn(spd->shader_va, spd->shader_size, st->translate_va_user))) {
-          output_trace_sha256_hex(isa, spd->shader_size, rec.shader_isa_sha256);
-        }
-      }
-    }
-  }
+  valhall_populate_dispatch_record(st, info, kbaseDiffReadMemCb, st, ++ctx->seq, 1U, 0U, &rec);
   output_trace_record_dispatch(ctx->rec, &rec);
 }
 
-// Runs the EXACT same Panthor UAPI workload against any Panthor-compatible backend
-// (either libpanthor_emu directly or PanthorToKbaseAdapter -> libmali_kbase_emu_stub).
 template <typename Backend>
 void runPanthorWorkload(Backend &b) {
   int fd = b.openDrm("/dev/dri/renderD128", 2, 0);

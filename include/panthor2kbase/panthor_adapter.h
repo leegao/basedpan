@@ -7,6 +7,7 @@
 #include "panthor2kbase/panthor_backend_abi.h"
 
 struct MaliKbaseBackendOps;
+struct pollfd;
 
 namespace panthor2kbase {
 
@@ -29,6 +30,7 @@ class PanthorToKbaseAdapter {
   int ioctlDrm(int fd, unsigned long req, void *arg);
   void *mmapDrm(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
   int munmapDrm(void *addr, size_t len);
+  int pollDrm(struct pollfd *fds, unsigned long nfds, int timeout);
 
   /**
    * Checks whether `addr` belongs to an adapter-managed BO or USER_MMIO mapping.
@@ -43,11 +45,16 @@ class PanthorToKbaseAdapter {
   uint64_t totalCsfSyncUpgrades() const;
   uint64_t totalTilerHeapRewrites() const;
   uint64_t identityArenaBase() const;
+  uint64_t fixedVaZoneBase() const;
+  uint64_t fixedVaAllocCount() const;
   uint64_t execFixedBiasCount() const;
   uint32_t distinctVmMaliFdCount() const;
   uint64_t lastUserIoInsertOffset() const;
   uint64_t memAliasCalls() const;
   uint64_t memCommitCalls() const;
+  uint64_t memImportCalls() const;
+  uint64_t glbIfaceProbedCount() const;
+  uint64_t timeinfoProbedCount() const;
   uint64_t probedCoherencyFeatures() const;
   uint64_t transitiveChunksNormalized() const;
   uint32_t openVirtualFdCount() const;

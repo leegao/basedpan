@@ -153,7 +153,7 @@ PROFILES: Dict[str, KbaseProfile] = {
             same_va_munmap_destroys_gpu_va=True,
             requires_deferred_sync_drain=True,
         ),
-        group_create_ioctl_sizes=(40, 56, 32),
+        group_create_ioctl_sizes=(40, 64, 32),
         tiler_heap_init_ioctl_size=24,
         user_io_csi_stride=0,
     ),

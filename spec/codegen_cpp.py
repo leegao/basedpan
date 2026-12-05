@@ -230,7 +230,7 @@ def generate_cpp(out_dir: Path) -> None:
             f"    {'true' if prof.quirks.same_va_munmap_destroys_gpu_va else 'false'},",
             f"    {'true' if prof.quirks.requires_deferred_sync_drain else 'false'},",
             f"  }},",
-            f"  {{VaStrategy::kSameVaMapFixed, CsgTopologyPolicy::kAutoByQuirk, SyncobjBackingPolicy::kEventBoSeqno, true, true, false, true}},",
+            f"  {{VaStrategy::{'kFixedVa' if prof.supports_fixed_va else 'kShadowVaRewrite'}, CsgTopologyPolicy::kAutoByQuirk, SyncobjBackingPolicy::kEventBoSeqno, true, true, false, true}},",
             f"  {prof.user_io_csi_stride}U,",
             f"}};",
         ])
