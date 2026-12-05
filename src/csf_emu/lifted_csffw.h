@@ -8,7 +8,7 @@
  *     mappings without raw pointer casts.
  *   - `MaliCsfGpuRunHookFn`: pluggable GPU endpoint dispatch hook for
  *     RUN_COMPUTE (0x04), RUN_TILING (0x05), RUN_IDVS (0x06), RUN_FRAGMENT (0x07),
- *     RUN_FULLSCREEN (0x08), and RUN_COMPUTE_INDIRECT (0x29), defaulting to
+ *     RUN_FULLSCREEN (0x08), and RUN_COMPUTE_INDIRECT (0x2C), defaulting to
  *     `default_valhall_gpu_run_stub`.
  */
 
@@ -128,7 +128,7 @@ typedef struct MaliCsfGpuRunInfo {
 /**
  * Pluggable GPU endpoint dispatch hook invoked for RUN_COMPUTE (0x04),
  * RUN_TILING (0x05), RUN_IDVS (0x06), RUN_FRAGMENT (0x07),
- * RUN_FULLSCREEN (0x08), and RUN_COMPUTE_INDIRECT (0x29).
+ * RUN_FULLSCREEN (0x08), and RUN_COMPUTE_INDIRECT (0x2C).
  */
 typedef void (*MaliCsfGpuRunHookFn)(struct csffw_emu_state *st,
                                     const MaliCsfGpuRunInfo *info,

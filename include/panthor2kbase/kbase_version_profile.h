@@ -8,6 +8,7 @@ enum class VaStrategy : uint32_t {
   kFixedVa = 0,
   kSameVaMapFixed = 1,
   kShadowVaRewrite = 2,
+  kHybridSameVaExecFixed = 3,
 };
 
 enum class CsgTopologyPolicy : uint32_t {
@@ -40,7 +41,7 @@ struct KbaseQuirks {
 };
 
 struct AdapterDegreesOfFreedom {
-  VaStrategy va_strategy = VaStrategy::kSameVaMapFixed;
+  VaStrategy va_strategy = VaStrategy::kHybridSameVaExecFixed;
   CsgTopologyPolicy csg_topology = CsgTopologyPolicy::kAutoByQuirk;
   SyncobjBackingPolicy syncobj_backing = SyncobjBackingPolicy::kEventBoSeqno;
   bool enable_grow_on_gpf = true;
@@ -54,7 +55,7 @@ struct TargetConfig {
   KbaseVersion version{};
   KbaseQuirks quirks{};
   AdapterDegreesOfFreedom dof{};
-  uint32_t user_io_csi_stride = 0x80;
+  uint32_t user_io_csi_stride = 0x10;
 
   constexpr bool supportsMemAllocEx() const { return version.atLeast(1, 9); }
   constexpr bool supportsFixedVa() const { return version.atLeast(1, 9); }

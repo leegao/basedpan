@@ -57,7 +57,8 @@ extern "C" {
 #define BASE_MEM_DONT_NEED                  (1ULL << 17)  /* 0x00020000 */
 #define BASE_MEM_IMPORT_SHARED              (1ULL << 18)  /* 0x00040000 */
 #define BASE_MEM_CSF_EVENT                  (1ULL << 19)  /* 0x00080000 */
-#define BASE_MEM_TILER_ALIGN_TOP            (1ULL << 20)  /* 0x00100000 */
+#define BASE_MEM_UNUSED_BIT_20              (1ULL << 20)  /* 0x00100000: unused on CSF (-EINVAL) */
+#define BASE_MEM_TILER_ALIGN_TOP            BASE_MEM_UNUSED_BIT_20 /* JM-only; invalid on CSF */
 #define BASE_MEM_UNCACHED_GPU               (1ULL << 21)  /* 0x00200000 */
 
 #define BASE_MEM_GROUP_ID_SHIFT             22
@@ -89,7 +90,7 @@ extern "C" {
 /* Special Mmap Handles (Page-Aligned Cookies in mali_base_common_kernel.h) */
 #define BASE_MEM_INVALID_HANDLE                (0ULL  << 12)
 #define BASE_MEM_MAP_TRACKING_HANDLE           (3ULL  << 12)
-#define BASEP_MEM_WRITE_ALLOC_PAGES_HANDLE     (46ULL << 12)
+#define BASEP_MEM_WRITE_ALLOC_PAGES_HANDLE     (4ULL  << 12)
 #define BASEP_MEM_CSF_USER_REG_PAGE_HANDLE     (47ULL << 12)
 #define BASEP_MEM_CSF_USER_IO_PAGES_HANDLE     (48ULL << 12)
 #define BASE_MEM_COOKIE_BASE                   (64ULL << 12)
@@ -464,9 +465,8 @@ union kbase_ioctl_cs_queue_group_create_64 {
       __u8 compute_max;
       __u8 csi_handlers;
       __u8 padding[2];
-      __u64 reserved;
-      __u64 dvs_buf;
-      __u64 extra[2];
+      __u64 dvs_buf;    /* offset 32, matching Husky 40B and 112B layouts */
+      __u64 extra[3];   /* bytes 40..63 */
    } in;
    struct {
       __u8 group_handle;
@@ -538,7 +538,8 @@ enum base_gpu_queue_group_error_type {
    BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FATAL = 1,
    BASE_GPU_QUEUE_GROUP_ERROR_TIMEOUT = 2,
    BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM = 3,
-   BASE_GPU_QUEUE_GROUP_ERROR_FATAL_COUNT = 4
+   BASE_GPU_QUEUE_GROUP_ERROR_QUEUE_ERROR_FAULT = 4,
+   BASE_GPU_QUEUE_GROUP_ERROR_FATAL_COUNT = 5
 };
 
 enum base_csf_notification_type {
@@ -561,12 +562,23 @@ struct base_gpu_queue_error_fatal_payload {
    __u8 padding[3];
 };
 
+struct base_gpu_queue_error_fault_payload {
+   __u64 sideband;
+   __u32 status;
+   __u8 csi_index;
+   __u8 padding[3];
+   __u64 addr;
+   __u32 fault_status;
+   __u32 padding2;
+};
+
 struct base_gpu_queue_group_error {
    __u8 error_type;
    __u8 padding[7];
    union {
       struct base_gpu_queue_group_error_fatal_payload fatal_group;
       struct base_gpu_queue_error_fatal_payload fatal_queue;
+      struct base_gpu_queue_error_fault_payload fault_queue;
    } payload;
 };
 
@@ -813,14 +825,22 @@ struct kbase_ioctl_context_priority_check {
    _IOWR(KBASE_IOCTL_TYPE, 54, struct kbase_ioctl_context_priority_check)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18 \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_1_18)
-#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE \
+struct kbase_ioctl_read_user_page {
+   __u32 offset;
+   __u32 val;
+};
+
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_56 \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_56)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_64 \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_64)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_112 \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_112)
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_112
 #define KBASE_IOCTL_MEM_ALLOC_EX \
    _IOWR(KBASE_IOCTL_TYPE, 59, union kbase_ioctl_mem_alloc_ex)
+#define KBASE_IOCTL_READ_USER_PAGE \
+   _IOWR(KBASE_IOCTL_TYPE, 60, struct kbase_ioctl_read_user_page)
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,7 @@ class VaStrategy(Enum):
 
     FIXED_VA = "FIXED_VA"
     SAME_VA_MAP_FIXED = "SAME_VA_MAP_FIXED"
+    HYBRID_SAME_VA_EXEC_FIXED = "HYBRID_SAME_VA_EXEC_FIXED"
     SHADOW_VA_REWRITE = "SHADOW_VA_REWRITE"
 
 
@@ -67,7 +68,7 @@ class KbaseQuirks:
 class AdapterDegreesOfFreedom:
     """Performance and correctness tuning knobs delta exposed by the DSL."""
 
-    va_strategy: VaStrategy = VaStrategy.SAME_VA_MAP_FIXED
+    va_strategy: VaStrategy = VaStrategy.HYBRID_SAME_VA_EXEC_FIXED
     csg_topology: CsgTopologyPolicy = CsgTopologyPolicy.AUTO_BY_QUIRK
     syncobj_backing: SyncobjBackingPolicy = SyncobjBackingPolicy.EVENT_BO_SEQNO
     enable_grow_on_gpf: bool = True
@@ -142,7 +143,7 @@ PROFILES: Dict[str, KbaseProfile] = {
     "mt6878_r44p1_v1_21": KbaseProfile(
         name="mt6878_r44p1_v1_21",
         ddk_release="r44p1",
-        soc_example="MediaTek Dimensity 7300 (Mali-G615 MC2, COHERENCY_NONE)",
+        soc_example="MediaTek Dimensity 7300 [synthetic profile; bundled .ko is GS201 r47p0 UK 1.24]",
         version=KbaseVersion(1, 21),
         quirks=KbaseQuirks(
             broken_shared_csg=True,
@@ -176,7 +177,7 @@ PROFILES: Dict[str, KbaseProfile] = {
     "husky_r54p1_v1_38": KbaseProfile(
         name="husky_r54p1_v1_38",
         ddk_release="r54p1-11eac0",
-        soc_example="Google Pixel 8 Pro (Tensor G3, Mali-G715 MC7)",
+        soc_example="Google Pixel 8 Pro (Tensor G3, Mali-G715 MC7; headers UK 1.33, lifted .ko UK 1.38)",
         version=KbaseVersion(1, 38),
         quirks=KbaseQuirks(
             broken_shared_csg=False,
@@ -188,6 +189,6 @@ PROFILES: Dict[str, KbaseProfile] = {
         ),
         group_create_ioctl_sizes=(40, 64, 112, 32),
         tiler_heap_init_ioctl_size=24,
-        user_io_csi_stride=0x80,
+        user_io_csi_stride=0x10,
     ),
 }

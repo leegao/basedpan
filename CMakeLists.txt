@@ -146,3 +146,18 @@ foreach(PROF mt6878_r44p1_v1_21 gs201_r47p0_v1_24 husky_r54p1_v1_38)
     DEPENDS differential_trace_gen
   )
 endforeach()
+
+add_executable(test_audit_remediations tests/test_audit_remediations.cpp)
+target_include_directories(test_audit_remediations PRIVATE
+  "${CMAKE_SOURCE_DIR}/include"
+  "${GEN_DIR}"
+  "${PANTHOR_UAPI_DIR}"
+  "${LIBDRM_INCLUDE_DIRS}"
+  "${CMAKE_SOURCE_DIR}/include/bionic_runtime"
+  "${CMAKE_SOURCE_DIR}/include/mali_kbase_abi"
+)
+target_link_libraries(test_audit_remediations PRIVATE panthor_emu panthor2kbase_adapter dl)
+target_compile_options(test_audit_remediations PRIVATE -Wall -Wextra)
+add_test(NAME audit_remediations_g01_g25
+  COMMAND test_audit_remediations "${KBASE_STUB_SO}"
+)

@@ -34,6 +34,10 @@ class PanthorToKbaseAdapter {
   uint64_t totalKbaseIoctls() const;
   uint64_t totalCsfSyncUpgrades() const;
   uint64_t totalTilerHeapRewrites() const;
+  uint64_t identityArenaBase() const;
+  uint64_t execFixedBiasCount() const;
+  uint32_t distinctVmMaliFdCount() const;
+  uint64_t lastUserIoInsertOffset() const;
 
  private:
   struct Impl;

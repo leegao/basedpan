@@ -122,7 +122,10 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
                     ReturnOk("VM_CREATE translated"),
                 )
             ),
-            invariants=("All VMs share the single kbase_context address space with disjoint VA tracking",),
+            invariants=(
+                "Multi-VM isolation: Phi_vm maps each vm_id -> dedicated /dev/mali0 FD (G-04)",
+                "Hybrid VA arena: va_bits=42 reserves [4 GiB, 2 TiB) PROT_NONE for NOEXEC SAME_VA identity (G-01/G-03)",
+            ),
         ),
         TranslationRule(
             panthor_op="VM_DESTROY",
@@ -136,7 +139,7 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
         ),
         TranslationRule(
             panthor_op="VM_GET_STATE",
-            doc="Report VM_STATE_USABLE unless an unrecoverable MMU fault was observed on the kbase context.",
+            doc="Drain /dev/mali0 BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR events (G-14) and report VM_STATE_USABLE or VM_STATE_UNUSABLE.",
             body=Seq(
                 (
                     CallRuntime("vm_get_state", ("req",)),
@@ -147,24 +150,24 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
         TranslationRule(
             panthor_op="BO_CREATE",
             doc=(
-                "Allocate a Kbase memory region. On v >= 1.9 with VA_STRATEGY=FIXED_VA, defer GPU VA "
-                "placement until VM_BIND or use BASE_MEM_FIXED; with SAME_VA_MAP_FIXED, allocate with "
-                "BASE_MEM_SAME_VA and materialize at VM_BIND via MAP_FIXED_NOREPLACE."
+                "Deferred BO creation (G-01/G-02/G-03): reject NO_MMAP|WB_MMAP with -EINVAL "
+                "(panthor_drv.c:1054), record metadata only, and NEVER allocate BASE_MEM_FIXABLE "
+                "(mutually exclusive with BASE_MEM_FIXED per mali_kbase_core_linux.c:1020-1024). "
+                "Pre-bind mmap() uses a staging memfd_create mapping; Kbase allocation occurs at VM_BIND "
+                "(SAME_VA inside [4 GiB, 2 TiB) for NOEXEC; EXEC_FIXED_VA +0x8001_0000_0000 for PROT_GPU_EX). "
+                "Exportable PRIME BOs use memfd/dma_heap + KBASE_IOCTL_MEM_IMPORT(UMM) (G-05)."
             ),
             body=Seq(
                 (
-                    If(
-                        ProfilePred("supports_mem_alloc_ex"),
-                        EmitKbase(("MEM_ALLOC_EX", "MEM_ALLOC"), "bo_alloc"),
-                        EmitKbase(("MEM_ALLOC",), "bo_alloc"),
-                    ),
-                    CallRuntime("bo_register_handle", ("req", "bo_alloc")),
+                    CallRuntime("bo_register_deferred", ("req",)),
                     ReturnOk("BO_CREATE translated"),
                 )
             ),
             invariants=(
-                "General BOs NEVER set BASE_MEM_CSF_EVENT (prevents 0x88 shareability fault and MEM_ALIAS ENOMEM)",
-                "CPU mmap for SAME_VA BOs is pinned until VM_BIND(UNMAP) + GEM_CLOSE",
+                "General BOs NEVER set BASE_MEM_CSF_EVENT (mali_kbase_mem.c:1153-1172)",
+                "NEVER mix BASE_MEM_FIXED and BASE_MEM_FIXABLE in one kbase_context (G-02)",
+                "NEVER combine BASE_MEM_SAME_VA with BASE_MEM_PROT_GPU_EX (mali_kbase_mem.c:2137, G-03)",
+                "BASE_MEM_UNCACHED_GPU is bit 21 (1<<21); bit 20 is BASE_MEM_UNUSED_BIT_20 on CSF (G-07/G-23)",
             ),
         ),
         TranslationRule(
@@ -185,9 +188,9 @@ def build_panthor_to_kbase_spec() -> Dict[str, TranslationRule]:
         TranslationRule(
             panthor_op="VM_BIND",
             doc=(
-                "Bind/unbind Panthor BO ranges at explicit GPU VAs without mesa_overlay. "
-                "Supports 2-op contiguous circular ringbuffer aliasing via KBASE_IOCTL_MEM_ALIAS, "
-                "single-BO exact VA binding via FIXED_VA or SAME_VA+MAP_FIXED_NOREPLACE, and shadow VA table recording."
+                "Bind/unbind Panthor BO ranges (MAP, UNMAP, SYNC_ONLY, OP_MAP_SPARSE) without mesa_overlay. "
+                "Enforces VM_BIND_ASYNC sync checks (panthor_drm.h:645,686), Hybrid SAME_VA identity for NOEXEC, "
+                "EXEC_FIXED_VA (+0x8001_0000_0000) for PROT_GPU_EX, atomic MAP_FIXED staging swap, and partial-unmap tracking."
             ),
             body=Seq(
                 (

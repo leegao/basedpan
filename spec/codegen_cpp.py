@@ -173,7 +173,7 @@ def generate_cpp(out_dir: Path) -> None:
         "  virtual int vm_create_logical(void *req) = 0;",
         "  virtual int vm_destroy_logical(void *req) = 0;",
         "  virtual int vm_get_state(void *req) = 0;",
-        "  virtual int bo_register_handle(void *req, const KbaseCallResult &alloc) = 0;",
+        "  virtual int bo_register_deferred(void *req) = 0;",
         "  virtual int bo_ensure_committed(void *req) = 0;",
         "  virtual int bo_assign_mmap_cookie(void *req) = 0;",
         "  virtual int vm_bind_fixed_va(void *req) = 0;",

@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -216,13 +217,17 @@ struct PanthorFileCtx {
       --it;
       const auto &m = it->second;
       if (cur < m.va || cur >= m.va + m.size) return false;
-      auto bit = bos.find(m.bo_handle);
-      if (bit == bos.end() || !bit->second.host_mem) return false;
       const uint64_t within = cur - m.va;
       const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, m.size - within));
-      const uint64_t bo_off = m.bo_offset + within;
-      if (bo_off + chunk > bit->second.size) return false;
-      std::memcpy(out, static_cast<const uint8_t *>(bit->second.host_mem) + bo_off, chunk);
+      if (m.flags & DRM_PANTHOR_VM_BIND_OP_MAP_SPARSE) {
+        std::memset(out, 0, chunk);
+      } else {
+        auto bit = bos.find(m.bo_handle);
+        if (bit == bos.end() || !bit->second.host_mem) return false;
+        const uint64_t bo_off = m.bo_offset + within;
+        if (bo_off + chunk > bit->second.size) return false;
+        std::memcpy(out, static_cast<const uint8_t *>(bit->second.host_mem) + bo_off, chunk);
+      }
       out += chunk;
       cur += chunk;
       rem -= chunk;
@@ -287,21 +292,50 @@ void csffwPanthorGpuRunHook(struct csffw_emu_state *st, const MaliCsfGpuRunInfo 
   rec.spd_va = info->spd_va;
   rec.fbd_va = info->fbd_va;
 
-  if (info->opcode == 0x04 || info->opcode == 0x29 || info->opcode == 44) {
+  /* v11.xml:566: RUN_COMPUTE=0x04, RUN_COMPUTE_INDIRECT=0x2C (44).
+   * 0x29 is PROT_REGION and 0x05 does not exist in v11.xml (G-09). */
+  if (info->opcode == 0x04 || info->opcode == 0x2C) {
     gs.stats.run_compute_dispatches++;
   } else if (info->opcode == 0x06) {
     gs.stats.run_idvs_dispatches++;
   } else if (info->opcode == 0x07 || info->opcode == 0x08) {
     gs.stats.run_fragment_dispatches++;
-  } else if (info->opcode == 0x05) {
-    gs.stats.run_tiler_dispatches++;
   }
 
   std::strcpy(rec.shader_isa_sha256,
               "0000000000000000000000000000000000000000000000000000000000000000");
   if (rec.spd_va != 0ULL) {
-    ValhallSpd spd{};
-    if (hctx->fctx->readGpuMem(hctx->vm_id, rec.spd_va, &spd, sizeof(spd))) {
+    /* First inspect real 32-byte Valhall Shader Program Descriptor (v11.xml:1775-1788, G-10):
+     * word 0 bits [3:0] == 8 (Shader), word 2:0 (byte offset +8) == 64-bit Binary VA. */
+    uint8_t raw_spd[64]{};
+    const bool read32 = hctx->fctx->readGpuMem(hctx->vm_id, rec.spd_va, raw_spd, 32);
+    uint32_t word0 = 0;
+    if (read32) std::memcpy(&word0, raw_spd, sizeof(word0));
+    if (read32 && (word0 & 0xFU) == 8U) {
+      uint64_t binary_va = 0;
+      std::memcpy(&binary_va, raw_spd + 8, sizeof(binary_va));
+      rec.shader_va = binary_va;
+      if (binary_va != 0ULL) {
+        /* Hardware SPDs have no shader_size field: scan 64-bit Valhall instructions
+         * until terminal END flow-control (bits [62:59] == 0x8) or 64 KiB cap. */
+        std::vector<uint8_t> isa;
+        constexpr size_t kMaxScanBytes = 64U * 1024U;
+        for (size_t off = 0; off < kMaxScanBytes; off += 8U) {
+          uint64_t instr = 0;
+          if (!hctx->fctx->readGpuMem(hctx->vm_id, binary_va + off, &instr, sizeof(instr))) break;
+          const auto *p = reinterpret_cast<const uint8_t *>(&instr);
+          isa.insert(isa.end(), p, p + 8U);
+          if (((instr >> 59) & 0xFU) == 0x8U) break;
+        }
+        rec.shader_size_bytes = static_cast<uint32_t>(isa.size());
+        if (!isa.empty()) {
+          output_trace_sha256_hex(isa.data(), isa.size(), rec.shader_isa_sha256);
+        }
+      }
+    } else if (hctx->fctx->readGpuMem(hctx->vm_id, rec.spd_va, raw_spd, sizeof(ValhallSpd))) {
+      /* Legacy synthetic 64-byte test SPD fallback */
+      ValhallSpd spd{};
+      std::memcpy(&spd, raw_spd, sizeof(spd));
       rec.shader_va = spd.shader_va;
       rec.shader_size_bytes = spd.shader_size;
       if (spd.workgroup_x) rec.wg_x = spd.workgroup_x;
@@ -755,8 +789,11 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
                          std::min<size_t>(q->size, sizeof(info)));
       } else if (q->type == DRM_PANTHOR_DEV_QUERY_TIMESTAMP_INFO) {
         struct drm_panthor_timestamp_info info{};
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+        uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
         info.timestamp_frequency = 26000000ULL;
-        info.current_timestamp = 1000ULL;
+        info.current_timestamp = (ns / 1000ULL) * 26ULL;
         info.timestamp_offset = 0ULL;
         if (!q->pointer) q->size = sizeof(info);
         else std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(q->pointer)), &info,
@@ -802,6 +839,10 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
     }
     case DRM_PANTHOR_BO_CREATE: {
       auto *bc = static_cast<struct drm_panthor_bo_create *>(arg);
+      if ((bc->flags & DRM_PANTHOR_BO_NO_MMAP) && (bc->flags & DRM_PANTHOR_BO_WB_MMAP)) {
+        errno = EINVAL;
+        return -1;
+      }
       uint64_t aligned = (bc->size + 4095ULL) & ~4095ULL;
       if (aligned == 0) aligned = 4096ULL;
       int mfd = ::memfd_create("panthor_bo", MFD_CLOEXEC);
@@ -837,6 +878,10 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
         errno = ENOENT;
         return -1;
       }
+      if (it->second.flags & DRM_PANTHOR_BO_NO_MMAP) {
+        errno = EPERM;
+        return -1;
+      }
       mo->offset = it->second.mmap_offset;
       return 0;
     }
@@ -847,9 +892,41 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
         errno = EINVAL;
         return -1;
       }
+      const bool is_async = (vb->flags & DRM_PANTHOR_VM_BIND_ASYNC) != 0U;
       const auto *ops = reinterpret_cast<const struct drm_panthor_vm_bind_op *>(
           static_cast<uintptr_t>(vb->ops.array));
+      /* Pre-validate per panthor_drm.h:625,645,686 (G-11, G-13) */
       for (uint32_t i = 0; i < vb->ops.count; ++i) {
+        const uint32_t op_type = ops[i].flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
+        if (!is_async && (ops[i].syncs.count > 0U || op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY)) {
+          errno = EINVAL;
+          return -1;
+        }
+        if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP &&
+            (ops[i].flags & DRM_PANTHOR_VM_BIND_OP_MAP_SPARSE)) {
+          if (ops[i].bo_handle != 0U || ops[i].bo_offset != 0ULL ||
+              !(ops[i].flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC)) {
+            errno = EINVAL;
+            return -1;
+          }
+        }
+      }
+      for (uint32_t i = 0; i < vb->ops.count; ++i) {
+        const auto *sops = reinterpret_cast<const struct drm_panthor_sync_op *>(
+            static_cast<uintptr_t>(ops[i].syncs.array));
+        /* Wait on WAIT syncops before executing MAP/UNMAP (G-13) */
+        for (uint32_t s = 0; s < ops[i].syncs.count; ++s) {
+          if ((sops[s].flags & DRM_PANTHOR_SYNC_OP_SIGNAL) == 0U) {
+            uint64_t tv = sops[s].timeline_value ? sops[s].timeline_value : 1ULL;
+            auto sit = fctx.syncobjs.find(sops[s].handle);
+            if (sit != fctx.syncobjs.end() && sit->second.signaled_point < tv) {
+              gs.sync_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                auto it2 = fctx.syncobjs.find(sops[s].handle);
+                return it2 == fctx.syncobjs.end() || it2->second.signaled_point >= tv;
+              });
+            }
+          }
+        }
         const uint32_t op_type = ops[i].flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
         if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP) {
           fctx.unmapRange(vit->second, ops[i].va, ops[i].size);
@@ -862,8 +939,6 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
         } else if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
           fctx.unmapRange(vit->second, ops[i].va, ops[i].size);
         }
-        const auto *sops = reinterpret_cast<const struct drm_panthor_sync_op *>(
-            static_cast<uintptr_t>(ops[i].syncs.array));
         for (uint32_t s = 0; s < ops[i].syncs.count; ++s) {
           if (sops[s].flags & DRM_PANTHOR_SYNC_OP_SIGNAL) {
             if (auto sit = fctx.syncobjs.find(sops[s].handle); sit != fctx.syncobjs.end()) {
@@ -881,10 +956,34 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
     }
     case DRM_PANTHOR_TILER_HEAP_CREATE: {
       auto *hc = static_cast<struct drm_panthor_tiler_heap_create *>(arg);
+      /* panthor_heap.c:288-296 (G-15): initial_chunk_count > 0, page-aligned [128K, 8M] */
+      constexpr uint32_t kMinChunk = 128U * 1024U;
+      constexpr uint32_t kMaxChunk = 8U * 1024U * 1024U;
+      if (hc->initial_chunk_count == 0U || (hc->chunk_size & 4095U) != 0U ||
+          hc->chunk_size < kMinChunk || hc->chunk_size > kMaxChunk ||
+          (hc->max_chunks > 0U && hc->initial_chunk_count > hc->max_chunks)) {
+        errno = EINVAL;
+        return -1;
+      }
+      auto vit = fctx.vms.find(hc->vm_id);
+      if (vit == fctx.vms.end()) {
+        errno = EINVAL;
+        return -1;
+      }
       uint32_t h = fctx.next_heap_handle++;
       uint64_t ctx_va = fctx.next_heap_va;
       uint64_t chunk_va = ctx_va + 4096ULL;
-      fctx.next_heap_va += (hc->chunk_size ? hc->chunk_size : 1048576ULL) + 65536ULL;
+      uint64_t total_sz = 4096ULL + static_cast<uint64_t>(hc->chunk_size);
+      fctx.next_heap_va += total_sz + 65536ULL;
+      /* Back first chunk in VM and pack hdr->next = (prev_gpuva & ~0xFFF) | (chunk_size >> 12) */
+      void *hmem = ::mmap(nullptr, total_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (hmem != MAP_FAILED) {
+        uint32_t bo_h = fctx.next_bo_handle++;
+        fctx.bos[bo_h] = EmuBo{bo_h, total_sz, DRM_PANTHOR_BO_NO_MMAP, 0ULL, -1, 0, hmem, "tiler_heap"};
+        vit->second.mappings[ctx_va] = EmuVaMapping{ctx_va, total_sz, bo_h, 0ULL, DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC};
+        uint64_t hdr_next = (0ULL & ~0xFFFULL) | (static_cast<uint64_t>(hc->chunk_size) >> 12);
+        std::memcpy(static_cast<uint8_t *>(hmem) + 4096ULL, &hdr_next, sizeof(hdr_next));
+      }
       fctx.heaps[h] = EmuHeap{h, hc->vm_id, ctx_va, chunk_va, hc->chunk_size};
       hc->handle = h;
       hc->tiler_heap_ctx_gpu_va = ctx_va;
@@ -969,6 +1068,11 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
     }
     case DRM_PANTHOR_SET_USER_MMIO_OFFSET: {
       auto *mo = static_cast<struct drm_panthor_set_user_mmio_offset *>(arg);
+      if (mo->offset != DRM_PANTHOR_USER_MMIO_OFFSET_32BIT &&
+          mo->offset != DRM_PANTHOR_USER_MMIO_OFFSET_64BIT) {
+        errno = EINVAL;
+        return -1;
+      }
       fctx.user_mmio_offset = mo->offset;
       return 0;
     }
