@@ -11,8 +11,8 @@ struct MaliKbaseBackendOps;
 namespace panthor2kbase {
 
 /**
- * Creates a zero-mesa_overlay Panthor->Kbase adapter instance configured for
- * target profile `(v, kappa, delta)` and wired to a Kbase backend vtable
+ * Zero-mesa_overlay Panthor->Kbase adapter instance configured for target
+ * profile `(v, kappa, delta)` and wired to a Kbase backend vtable
  * (either `libmali_kbase_emu_stub.so` on x86-64 or POSIX `/dev/mali0`).
  */
 class PanthorToKbaseAdapter {
@@ -22,7 +22,10 @@ class PanthorToKbaseAdapter {
   ~PanthorToKbaseAdapter();
 
   int openDrm(const char *path, int flags, unsigned int mode);
+  int dupDrm(int fd);
   int closeDrm(int fd);
+  bool isVirtualFd(int fd) const;
+  int fstatDrm(int fd, void *statbuf) const;
   int ioctlDrm(int fd, unsigned long req, void *arg);
   void *mmapDrm(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
   int munmapDrm(void *addr, size_t len);

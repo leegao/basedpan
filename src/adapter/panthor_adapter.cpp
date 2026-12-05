@@ -1,12 +1,17 @@
 #include "panthor2kbase/panthor_adapter.h"
 
-#include "drm.h"
+#include <drm.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "mali_kbase_backend_abi.h"
@@ -22,6 +27,8 @@ namespace {
 constexpr int kAdapterVirtualFdBase = 30000;
 constexpr uint64_t kAdapterMmapCookieBase = 0x200000000ULL;
 constexpr uint32_t kRingBufSize = 64U * 1024U;
+constexpr uint32_t kDrmRenderMajor = 226U;
+constexpr uint32_t kDrmRenderMinor = 128U;
 
 struct AdapterBo {
   uint32_t gem_handle = 0;
@@ -81,15 +88,17 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
   const MaliKbaseBackendOps *kbase = nullptr;
   OutputTraceRecorder *trace_rec = nullptr;
 
-  std::mutex mu;
+  mutable std::mutex mu;
   int mali_fd = -1;
-  int virtual_fd = -1;
+  int next_vfd = kAdapterVirtualFdBase;
+  std::unordered_set<int> virtual_fds;
   uint64_t total_kbase_ioctls = 0;
   uint64_t total_sync_upgrades = 0;
   uint64_t total_heap_rewrites = 0;
 
   uint64_t event_bo_va = 0;
   uint8_t *event_bo_cpu = nullptr;
+  void *user_mmio_page = nullptr;
 
   uint32_t next_vm_id = 1;
   uint32_t next_bo_handle = 1;
@@ -97,7 +106,7 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
   uint32_t next_heap_handle = 1;
   uint32_t next_syncobj_handle = 1;
   uint64_t next_mmap_cookie = kAdapterMmapCookieBase;
-  uint64_t user_mmio_offset = 0;
+  uint64_t user_mmio_offset = DRM_PANTHOR_USER_MMIO_OFFSET;
 
   std::unordered_map<uint32_t, uint64_t> vms;
   std::unordered_map<uint32_t, AdapterBo> bos;
@@ -105,6 +114,20 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
   std::unordered_map<uint32_t, AdapterGroup> groups;
   std::unordered_map<uint32_t, AdapterHeap> heaps;
   std::unordered_map<uint32_t, AdapterSyncobj> syncobjs;
+
+  Impl() {
+    user_mmio_page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (user_mmio_page != MAP_FAILED && user_mmio_page != nullptr) {
+      std::memset(user_mmio_page, 0, 4096);
+      *static_cast<uint32_t *>(user_mmio_page) = 1U;
+    } else {
+      user_mmio_page = nullptr;
+    }
+  }
+
+  ~Impl() override {
+    if (user_mmio_page) ::munmap(user_mmio_page, 4096);
+  }
 
   int kbaseIoctl(unsigned long req, void *arg) {
     if (!kbase || !kbase->ioctl_mali || mali_fd < 0) {
@@ -117,7 +140,7 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
 
   int initKbaseContextLocked() {
     if (mali_fd >= 0) return 0;
-    mali_fd = kbase->open_mali("/dev/mali0", 2 /* O_RDWR */, 0);
+    mali_fd = kbase->open_mali("/dev/mali0", 2, 0);
     if (mali_fd < 0) return -1;
 
     struct kbase_ioctl_version_check vc{};
@@ -129,7 +152,6 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     sf.create_flags = 0U;
     kbaseIoctl(KBASE_IOCTL_SET_FLAGS, &sf);
 
-    // Allocate isolated event_bo (BASE_MEM_CSF_EVENT) for completion seqnos.
     union kbase_ioctl_mem_alloc ma{};
     ma.in.va_pages = 16;
     ma.in.commit_pages = 16;
@@ -141,7 +163,8 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
                                  mali_fd, static_cast<int64_t>(ma.out.gpu_va));
       if (p != MAP_FAILED && p != nullptr) {
         event_bo_cpu = static_cast<uint8_t *>(p);
-        event_bo_va = (ma.out.gpu_va >= 0x10000000ULL) ? ma.out.gpu_va : reinterpret_cast<uintptr_t>(p);
+        event_bo_va = (ma.out.gpu_va >= 0x10000000ULL) ? ma.out.gpu_va
+                                                       : reinterpret_cast<uintptr_t>(p);
         std::memset(event_bo_cpu, 0, 16 * 4096);
       }
     }
@@ -175,20 +198,16 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     return nullptr;
   }
 
-  // Translates embedded Panthor VAs inside MOVE48 instructions and SPD descriptors
-  // when Panthor's explicit VA differs from Kbase's assigned SAME_VA.
   void alphaRenameStreamVas(uint64_t *stream, size_t size_bytes) {
     const size_t count = size_bytes / sizeof(uint64_t);
     for (size_t i = 0; i < count; ++i) {
       const uint64_t insn = stream[i];
       const uint8_t op = static_cast<uint8_t>((insn >> 56) & 0xffU);
-      if (op == 0x01U) {  // MOVE48
+      if (op == 0x01U) {
         const uint64_t imm48 = insn & 0xffffffffffffULL;
         if (AdapterBo *b = findBoByPanthorVa(imm48)) {
           const uint64_t kva = b->kbase_gpu_va + (imm48 - b->panthor_bound_va);
           stream[i] = (insn & 0xffff000000000000ULL) | (kva & 0xffffffffffffULL);
-          // If this MOVE48 points to a 64-byte SPD struct whose first qword is shader_va,
-          // also alpha-rename SPD.shader_va in-place so the Valhall shader core reads the mapped ISA.
           const uint8_t dst = static_cast<uint8_t>((insn >> 48) & 0xffU);
           if (dst == 22U) {
             if (auto *spd_words = static_cast<uint64_t *>(resolvePanthorVaCpu(imm48, 64))) {
@@ -355,27 +374,54 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     auto *q = static_cast<struct drm_panthor_dev_query *>(req);
     if (q->type == DRM_PANTHOR_DEV_QUERY_GPU_INFO) {
       struct drm_panthor_gpu_info info{};
-      info.gpu_id = 0x11820000U;
+      info.gpu_id = 0xb8020000U;
       info.csf_id = (1U << 24) | (3U << 16) | (8U << 8) | 8U;
+      info.l2_features = 0x07130206U;
+      info.tiler_features = 0x00000809U;
+      info.mem_features = 0x00000001U;
       info.mmu_features = 0x00002830U;
+      info.thread_features = 0x0a040400U;
+      info.max_threads = 2048U;
+      info.thread_max_workgroup_size = 1024U;
+      info.thread_max_barrier_size = 1024U;
+      info.coherency_features = 0x00000001U;
+      info.texture_features[0] = 0xc1fe001eU;
+      info.texture_features[1] = 0x00000003U;
+      info.as_present = 0xffU;
       info.shader_present = 0x7fULL;
       info.tiler_present = 0x1ULL;
       info.l2_present = 0x1ULL;
+      info.core_features = 4U;
       if (!q->pointer) q->size = sizeof(info);
       else std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(q->pointer)), &info,
-                       q->size < sizeof(info) ? q->size : sizeof(info));
+                       std::min<size_t>(q->size, sizeof(info)));
     } else if (q->type == DRM_PANTHOR_DEV_QUERY_CSIF_INFO) {
       struct drm_panthor_csif_info info{};
       info.csg_slot_count = 8U; info.cs_slot_count = 8U;
       info.cs_reg_count = 96U; info.scoreboard_slot_count = 8U;
+      info.unpreserved_cs_reg_count = 4U;
       if (!q->pointer) q->size = sizeof(info);
       else std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(q->pointer)), &info,
-                       q->size < sizeof(info) ? q->size : sizeof(info));
+                       std::min<size_t>(q->size, sizeof(info)));
+    } else if (q->type == DRM_PANTHOR_DEV_QUERY_TIMESTAMP_INFO) {
+      struct drm_panthor_timestamp_info info{};
+      info.timestamp_frequency = 26000000ULL;
+      info.current_timestamp = 1000ULL;
+      if (!q->pointer) q->size = sizeof(info);
+      else std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(q->pointer)), &info,
+                       std::min<size_t>(q->size, sizeof(info)));
+    } else if (q->type == DRM_PANTHOR_DEV_QUERY_GROUP_PRIORITIES_INFO) {
+      struct drm_panthor_group_priorities_info info{};
+      info.allowed_mask = 0x7U;
+      if (!q->pointer) q->size = sizeof(info);
+      else std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(q->pointer)), &info,
+                       std::min<size_t>(q->size, sizeof(info)));
     } else if (q->type == DRM_PANTHOR_DEV_QUERY_MMU_INFO) {
       struct drm_panthor_mmu_info info{};
+      info.page_size_bitmap = 0x1000ULL;
       if (!q->pointer) q->size = sizeof(info);
       else std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(q->pointer)), &info,
-                       q->size < sizeof(info) ? q->size : sizeof(info));
+                       std::min<size_t>(q->size, sizeof(info)));
     }
     return 0;
   }
@@ -420,7 +466,8 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     bo.va_pages = aligned >> 12;
     bo.committed_pages = aligned >> 12;
     bo.kbase_cookie_or_va = alloc.handle_or_va;
-    bo.kbase_gpu_va = (alloc.handle_or_va >= 0x10000000ULL) ? alloc.handle_or_va : reinterpret_cast<uintptr_t>(cpu);
+    bo.kbase_gpu_va = (alloc.handle_or_va >= 0x10000000ULL) ? alloc.handle_or_va
+                                                            : reinterpret_cast<uintptr_t>(cpu);
     bo.mmap_cookie = cookie;
     bo.cpu_ptr = cpu;
     bo.is_same_va = true;
@@ -432,10 +479,7 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     return 0;
   }
 
-  int bo_ensure_committed(void *req) override {
-    (void)req;
-    return 0;
-  }
+  int bo_ensure_committed(void *req) override { (void)req; return 0; }
 
   int bo_assign_mmap_cookie(void *req) override {
     auto *mo = static_cast<struct drm_panthor_bo_mmap_offset *>(req);
@@ -467,6 +511,15 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
         if (AdapterBo *b = findBoByPanthorVa(ops[i].va)) {
           if (b->vm_bind_count > 0) b->vm_bind_count--;
           if (b->vm_bind_count == 0) b->panthor_bound_va = 0;
+        }
+      }
+      const auto *sops = reinterpret_cast<const struct drm_panthor_sync_op *>(
+          static_cast<uintptr_t>(ops[i].syncs.array));
+      for (uint32_t s = 0; s < ops[i].syncs.count; ++s) {
+        if (sops[s].flags & DRM_PANTHOR_SYNC_OP_SIGNAL) {
+          if (auto sit = syncobjs.find(sops[s].handle); sit != syncobjs.end()) {
+            sit->second.value = sops[s].timeline_value ? sops[s].timeline_value : 1ULL;
+          }
         }
       }
     }
@@ -520,7 +573,8 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
       if (rcpu == MAP_FAILED || !rcpu) return -ENOMEM;
       std::memset(rcpu, 0, kRingBufSize + 4096U);
       sq.ring_cpu_ptr = static_cast<uint64_t *>(rcpu);
-      sq.ring_gpu_va = (ma.out.gpu_va >= 0x10000000ULL) ? ma.out.gpu_va : reinterpret_cast<uintptr_t>(rcpu);
+      sq.ring_gpu_va = (ma.out.gpu_va >= 0x10000000ULL) ? ma.out.gpu_va
+                                                        : reinterpret_cast<uintptr_t>(rcpu);
 
       struct kbase_ioctl_cs_queue_register qreg{};
       qreg.buffer_gpu_addr = sq.ring_gpu_va;
@@ -606,10 +660,7 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     return 0;
   }
 
-  int submit_prescan_waits(void *req) override {
-    (void)req;
-    return 0;
-  }
+  int submit_prescan_waits(void *req) override { (void)req; return 0; }
 
   int submit_normalize_streams(void *req, const gen::CsNormPolicy &policy) override {
     auto *gs = static_cast<struct drm_panthor_group_submit *>(req);
@@ -675,10 +726,8 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
       sq.insert_offset += slot_bytes;
       sq.emitted_jobs++;
 
-      // Write CS_INSERT into USER_IO input page (page 1 = +4096; respecting 1.35 CSI stride if active).
       if (sq.user_io_ptr) {
         size_t stride_off = cfg.supportsCsgUserIo135() ? (static_cast<size_t>(sq.csi_index) * cfg.user_io_csi_stride) : 0U;
-        // Note: libmali_kbase_emu_stub reads page 1 offset 0 for CS_INSERT in single-queue binding.
         auto *cs_insert = reinterpret_cast<volatile uint64_t *>(
             static_cast<uint8_t *>(sq.user_io_ptr) + 4096U);
         *cs_insert = sq.insert_offset;
@@ -720,7 +769,11 @@ struct PanthorToKbaseAdapter::Impl : public gen::TranslatorRuntime {
     user_mmio_offset = mo->offset;
     return 0;
   }
-  int bo_query_info(void *req) override { (void)req; return 0; }
+  int bo_query_info(void *req) override {
+    auto *qi = static_cast<struct drm_panthor_bo_query_info *>(req);
+    qi->extra_flags = 0U;
+    return 0;
+  }
 };
 
 PanthorToKbaseAdapter::PanthorToKbaseAdapter(const TargetConfig &cfg,
@@ -743,20 +796,50 @@ int PanthorToKbaseAdapter::openDrm(const char *path, int flags, unsigned int mod
   (void)path; (void)flags; (void)mode;
   std::lock_guard<std::mutex> lk(impl_->mu);
   if (impl_->initKbaseContextLocked() != 0) return -1;
-  impl_->virtual_fd = kAdapterVirtualFdBase;
-  return impl_->virtual_fd;
+  int fd = impl_->next_vfd++;
+  impl_->virtual_fds.insert(fd);
+  return fd;
+}
+
+int PanthorToKbaseAdapter::dupDrm(int fd) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (!impl_->virtual_fds.count(fd)) {
+    errno = EBADF;
+    return -1;
+  }
+  int new_fd = impl_->next_vfd++;
+  impl_->virtual_fds.insert(new_fd);
+  return new_fd;
 }
 
 int PanthorToKbaseAdapter::closeDrm(int fd) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (fd != impl_->virtual_fd) return -1;
-  impl_->virtual_fd = -1;
+  if (!impl_->virtual_fds.erase(fd)) return -1;
+  return 0;
+}
+
+bool PanthorToKbaseAdapter::isVirtualFd(int fd) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->virtual_fds.count(fd) > 0;
+}
+
+int PanthorToKbaseAdapter::fstatDrm(int fd, void *statbuf) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (!impl_->virtual_fds.count(fd) || !statbuf) {
+    errno = EBADF;
+    return -1;
+  }
+  auto *st = static_cast<struct stat *>(statbuf);
+  std::memset(st, 0, sizeof(*st));
+  st->st_mode = S_IFCHR | 0666;
+  st->st_rdev = makedev(kDrmRenderMajor, kDrmRenderMinor);
+  st->st_nlink = 1;
   return 0;
 }
 
 int PanthorToKbaseAdapter::ioctlDrm(int fd, unsigned long req, void *arg) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (fd != impl_->virtual_fd) {
+  if (!impl_->virtual_fds.count(fd)) {
     errno = EBADF;
     return -1;
   }
@@ -773,8 +856,26 @@ int PanthorToKbaseAdapter::ioctlDrm(int fd, unsigned long req, void *arg) {
     impl_->syncobjs.erase(sd->handle);
     return 0;
   }
-  if (nr == 0xc3U || nr == 0xcaU) return 0;
-  if (nr == 0x09U) {  // DRM_IOCTL_GEM_CLOSE
+  if (nr == 0xc1U) {
+    auto *sa = static_cast<struct drm_syncobj_handle *>(arg);
+    sa->fd = ::eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    return (sa->fd >= 0) ? 0 : -1;
+  }
+  if (nr == 0xc2U || nr == 0xc3U || nr == 0xc4U || nr == 0xc5U ||
+      nr == 0xcaU || nr == 0xccU || nr == 0xcdU) {
+    return 0;
+  }
+  if (nr == 0xcbU) {
+    auto *ta = static_cast<struct drm_syncobj_timeline_array *>(arg);
+    const auto *handles = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(ta->handles));
+    auto *points = reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(ta->points));
+    for (uint32_t i = 0; i < ta->count_handles; ++i) {
+      auto it = impl_->syncobjs.find(handles[i]);
+      points[i] = (it != impl_->syncobjs.end()) ? it->second.value : 0ULL;
+    }
+    return 0;
+  }
+  if (nr == 0x09U) {
     auto *gc = static_cast<struct drm_gem_close *>(arg);
     auto it = impl_->bos.find(gc->handle);
     if (it != impl_->bos.end()) {
@@ -793,11 +894,16 @@ int PanthorToKbaseAdapter::ioctlDrm(int fd, unsigned long req, void *arg) {
 void *PanthorToKbaseAdapter::mmapDrm(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
   (void)addr; (void)prot; (void)flags;
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (fd != impl_->virtual_fd) {
+  if (!impl_->virtual_fds.count(fd)) {
     errno = EBADF;
     return MAP_FAILED;
   }
-  auto it = impl_->cookie_to_bo.find(static_cast<uint64_t>(off));
+  const uint64_t uoff = static_cast<uint64_t>(off);
+  if (uoff == impl_->user_mmio_offset || uoff == DRM_PANTHOR_USER_MMIO_OFFSET_64BIT ||
+      uoff == DRM_PANTHOR_USER_MMIO_OFFSET_32BIT) {
+    return impl_->user_mmio_page ? impl_->user_mmio_page : MAP_FAILED;
+  }
+  auto it = impl_->cookie_to_bo.find(uoff);
   if (it == impl_->cookie_to_bo.end()) {
     errno = EINVAL;
     return MAP_FAILED;
@@ -812,7 +918,6 @@ void *PanthorToKbaseAdapter::mmapDrm(void *addr, size_t len, int prot, int flags
 
 int PanthorToKbaseAdapter::munmapDrm(void *addr, size_t len) {
   (void)addr; (void)len;
-  // Pin SAME_VA mapping until GEM_CLOSE so Kbase does not destroy the GPU VA prematurely.
   return 0;
 }
 

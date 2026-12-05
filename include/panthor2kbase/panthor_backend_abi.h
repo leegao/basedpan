@@ -13,16 +13,19 @@ extern "C" {
  * structurally and semantically compatible with `MaliKbaseBackendOps` and
  * `lifted_csffw.h` (`MaliCsfGpuRunHookFn` / `MaliCsfTranslateVaFn`).
  */
-#define PANTHOR_EMU_ABI_VERSION 1U
+#define PANTHOR_EMU_ABI_VERSION 2U
 
 typedef struct PanthorEmuStats {
   uint64_t open_calls;
   uint64_t close_calls;
+  uint64_t dup_calls;
   uint64_t ioctl_calls;
   uint64_t mmap_calls;
   uint64_t munmap_calls;
   uint64_t vm_binds;
   uint64_t bo_creates;
+  uint64_t prime_exports;
+  uint64_t prime_imports;
   uint64_t group_creates;
   uint64_t group_submits;
   uint64_t tiler_heap_creates;
@@ -32,6 +35,7 @@ typedef struct PanthorEmuStats {
   uint64_t run_fragment_dispatches;
   uint64_t run_tiler_dispatches;
   uint64_t sync_ops_executed;
+  uint64_t sync_wait_resumes;
 } PanthorEmuStats;
 
 typedef void (*PanthorEmuGpuRunHookFn)(const OutputShaderDispatchRecord *rec, void *user_data);
@@ -52,6 +56,9 @@ typedef struct PanthorBackendOps {
   void (*reset_stats)(void);
   void (*set_gpu_run_hook)(PanthorEmuGpuRunHookFn fn, void *user_data);
   void (*attach_trace_recorder)(OutputTraceRecorder *rec);
+
+  int (*dup_drm)(int fd);
+  int (*fstat_drm)(int fd, void *statbuf);
 } PanthorBackendOps;
 
 const PanthorBackendOps *panthor_emu_default_ops(void);
