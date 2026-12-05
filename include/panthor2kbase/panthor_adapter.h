@@ -1,0 +1,41 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include "panthor2kbase/kbase_version_profile.h"
+#include "panthor2kbase/output_trace.h"
+#include "panthor2kbase/panthor_backend_abi.h"
+
+struct MaliKbaseBackendOps;
+
+namespace panthor2kbase {
+
+/**
+ * Creates a zero-mesa_overlay Panthor->Kbase adapter instance configured for
+ * target profile `(v, kappa, delta)` and wired to a Kbase backend vtable
+ * (either `libmali_kbase_emu_stub.so` on x86-64 or POSIX `/dev/mali0`).
+ */
+class PanthorToKbaseAdapter {
+ public:
+  PanthorToKbaseAdapter(const TargetConfig &cfg, const MaliKbaseBackendOps *kbase_ops,
+                        OutputTraceRecorder *trace_rec = nullptr);
+  ~PanthorToKbaseAdapter();
+
+  int openDrm(const char *path, int flags, unsigned int mode);
+  int closeDrm(int fd);
+  int ioctlDrm(int fd, unsigned long req, void *arg);
+  void *mmapDrm(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
+  int munmapDrm(void *addr, size_t len);
+
+  const TargetConfig &config() const { return cfg_; }
+  uint64_t totalKbaseIoctls() const;
+  uint64_t totalCsfSyncUpgrades() const;
+  uint64_t totalTilerHeapRewrites() const;
+
+ private:
+  struct Impl;
+  TargetConfig cfg_;
+  Impl *impl_;
+};
+
+}  // namespace panthor2kbase

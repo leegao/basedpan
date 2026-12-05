@@ -70,3 +70,5 @@ docs/*.md
 predownloaded/*
 mkarchive.sh
 third_party/prebuilts/vulkan_panfrost/
+*.pyc
+archive-basedpan.zip*
