@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "lifted_csffw.h"
+#include "panthor2kbase/valhall_desc.h"
 #include "panthor_drm.h"
 
 namespace {
@@ -118,6 +119,7 @@ struct PanthorFileCtx {
 
   uint32_t next_vm_id = 1;
   uint32_t next_bo_handle = 1;
+  uint32_t next_internal_bo_handle = 0x80000000U;
   uint32_t next_group_handle = 1;
   uint32_t next_heap_handle = 1;
   uint32_t next_syncobj_handle = 1;
@@ -272,28 +274,18 @@ void *csffwTranslatePanthorVa(uint64_t gpu_va, size_t len, void *ud) {
   return vctx->fctx->translateVa(vctx->vm_id, gpu_va, len);
 }
 
+bool readPanthorVmMemCb(uint64_t gpu_va, void *dst, size_t len, void *ud) {
+  auto *hctx = static_cast<HookDispatchCtx *>(ud);
+  if (!hctx || !hctx->fctx) return false;
+  return hctx->fctx->readGpuMem(hctx->vm_id, gpu_va, dst, len);
+}
+
 void csffwPanthorGpuRunHook(struct csffw_emu_state *st, const MaliCsfGpuRunInfo *info, void *ud) {
-  (void)st;
   auto *hctx = static_cast<HookDispatchCtx *>(ud);
   if (!hctx || !hctx->fctx || !info) return;
 
   auto &gs = state();
-  OutputShaderDispatchRecord rec{};
-  rec.seq_id = ++gs.dispatch_seq;
-  rec.group_id = hctx->group_id;
-  rec.queue_index = hctx->queue_index;
-  rec.opcode = info->opcode;
-  rec.raw_insn = info->insn;
-  rec.wg_x = info->wg_x ? info->wg_x : 1U;
-  rec.wg_y = info->wg_y ? info->wg_y : 1U;
-  rec.wg_z = info->wg_z ? info->wg_z : 1U;
-  rec.task_axis_or_cfg = info->r33_task_axis_or_cfg;
-  rec.srdt_va = info->srdt_va;
-  rec.spd_va = info->spd_va;
-  rec.fbd_va = info->fbd_va;
-
-  /* v11.xml:566: RUN_COMPUTE=0x04, RUN_COMPUTE_INDIRECT=0x2C (44).
-   * 0x29 is PROT_REGION and 0x05 does not exist in v11.xml (G-09). */
+  /* v11.xml:566: RUN_COMPUTE=0x04, RUN_COMPUTE_INDIRECT=0x2C (44). */
   if (info->opcode == 0x04 || info->opcode == 0x2C) {
     gs.stats.run_compute_dispatches++;
   } else if (info->opcode == 0x06) {
@@ -302,53 +294,9 @@ void csffwPanthorGpuRunHook(struct csffw_emu_state *st, const MaliCsfGpuRunInfo 
     gs.stats.run_fragment_dispatches++;
   }
 
-  std::strcpy(rec.shader_isa_sha256,
-              "0000000000000000000000000000000000000000000000000000000000000000");
-  if (rec.spd_va != 0ULL) {
-    /* First inspect real 32-byte Valhall Shader Program Descriptor (v11.xml:1775-1788, G-10):
-     * word 0 bits [3:0] == 8 (Shader), word 2:0 (byte offset +8) == 64-bit Binary VA. */
-    uint8_t raw_spd[64]{};
-    const bool read32 = hctx->fctx->readGpuMem(hctx->vm_id, rec.spd_va, raw_spd, 32);
-    uint32_t word0 = 0;
-    if (read32) std::memcpy(&word0, raw_spd, sizeof(word0));
-    if (read32 && (word0 & 0xFU) == 8U) {
-      uint64_t binary_va = 0;
-      std::memcpy(&binary_va, raw_spd + 8, sizeof(binary_va));
-      rec.shader_va = binary_va;
-      if (binary_va != 0ULL) {
-        /* Hardware SPDs have no shader_size field: scan 64-bit Valhall instructions
-         * until terminal END flow-control (bits [62:59] == 0x8) or 64 KiB cap. */
-        std::vector<uint8_t> isa;
-        constexpr size_t kMaxScanBytes = 64U * 1024U;
-        for (size_t off = 0; off < kMaxScanBytes; off += 8U) {
-          uint64_t instr = 0;
-          if (!hctx->fctx->readGpuMem(hctx->vm_id, binary_va + off, &instr, sizeof(instr))) break;
-          const auto *p = reinterpret_cast<const uint8_t *>(&instr);
-          isa.insert(isa.end(), p, p + 8U);
-          if (((instr >> 59) & 0xFU) == 0x8U) break;
-        }
-        rec.shader_size_bytes = static_cast<uint32_t>(isa.size());
-        if (!isa.empty()) {
-          output_trace_sha256_hex(isa.data(), isa.size(), rec.shader_isa_sha256);
-        }
-      }
-    } else if (hctx->fctx->readGpuMem(hctx->vm_id, rec.spd_va, raw_spd, sizeof(ValhallSpd))) {
-      /* Legacy synthetic 64-byte test SPD fallback */
-      ValhallSpd spd{};
-      std::memcpy(&spd, raw_spd, sizeof(spd));
-      rec.shader_va = spd.shader_va;
-      rec.shader_size_bytes = spd.shader_size;
-      if (spd.workgroup_x) rec.wg_x = spd.workgroup_x;
-      if (spd.workgroup_y) rec.wg_y = spd.workgroup_y;
-      if (spd.workgroup_z) rec.wg_z = spd.workgroup_z;
-      if (spd.shader_va != 0ULL && spd.shader_size > 0U && spd.shader_size <= (4U << 20)) {
-        std::vector<uint8_t> isa(spd.shader_size);
-        if (hctx->fctx->readGpuMem(hctx->vm_id, spd.shader_va, isa.data(), isa.size())) {
-          output_trace_sha256_hex(isa.data(), isa.size(), rec.shader_isa_sha256);
-        }
-      }
-    }
-  }
+  OutputShaderDispatchRecord rec{};
+  valhall_populate_dispatch_record(st, info, readPanthorVmMemCb, hctx, ++gs.dispatch_seq,
+                                   hctx->group_id, hctx->queue_index, &rec);
 
   if (gs.trace_rec) output_trace_record_dispatch(gs.trace_rec, &rec);
   if (gs.run_hook) gs.run_hook(&rec, gs.run_hook_ud);
@@ -971,18 +919,28 @@ int emu_ioctl(int fd, unsigned long req, void *arg) {
         return -1;
       }
       uint32_t h = fctx.next_heap_handle++;
-      uint64_t ctx_va = fctx.next_heap_va;
-      uint64_t chunk_va = ctx_va + 4096ULL;
-      uint64_t total_sz = 4096ULL + static_cast<uint64_t>(hc->chunk_size);
+      /* Gap F: Back all initial_chunk_count chunks (capped to 64 MiB safety ceiling) and chain
+       * their hardware headers: hdr->next = (prev_chunk_va & ~0xFFF) | (chunk_size >> 12). */
+      const uint32_t backed_chunks = std::min<uint32_t>(hc->initial_chunk_count, 32U);
+      const uint64_t ctx_va = fctx.next_heap_va;
+      const uint64_t chunk_va = ctx_va + 4096ULL;
+      const uint64_t total_sz = 4096ULL + static_cast<uint64_t>(backed_chunks) * hc->chunk_size;
       fctx.next_heap_va += total_sz + 65536ULL;
-      /* Back first chunk in VM and pack hdr->next = (prev_gpuva & ~0xFFF) | (chunk_size >> 12) */
       void *hmem = ::mmap(nullptr, total_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (hmem != MAP_FAILED) {
-        uint32_t bo_h = fctx.next_bo_handle++;
+        uint32_t bo_h = fctx.next_internal_bo_handle++;
         fctx.bos[bo_h] = EmuBo{bo_h, total_sz, DRM_PANTHOR_BO_NO_MMAP, 0ULL, -1, 0, hmem, "tiler_heap"};
         vit->second.mappings[ctx_va] = EmuVaMapping{ctx_va, total_sz, bo_h, 0ULL, DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC};
-        uint64_t hdr_next = (0ULL & ~0xFFFULL) | (static_cast<uint64_t>(hc->chunk_size) >> 12);
-        std::memcpy(static_cast<uint8_t *>(hmem) + 4096ULL, &hdr_next, sizeof(hdr_next));
+        uint64_t prev_va = 0ULL;
+        for (uint32_t c = 0; c < backed_chunks; ++c) {
+          const uint64_t c_off = 4096ULL + static_cast<uint64_t>(c) * hc->chunk_size;
+          const uint64_t c_va = ctx_va + c_off;
+          uint64_t hdr_next = (prev_va & ~0xFFFULL) | (static_cast<uint64_t>(hc->chunk_size) >> 12);
+          std::memcpy(static_cast<uint8_t *>(hmem) + c_off, &hdr_next, sizeof(hdr_next));
+          prev_va = c_va;
+        }
+        /* Store head of free chunk list in the 64-byte tiler heap context header. */
+        std::memcpy(hmem, &prev_va, sizeof(prev_va));
       }
       fctx.heaps[h] = EmuHeap{h, hc->vm_id, ctx_va, chunk_va, hc->chunk_size};
       hc->handle = h;

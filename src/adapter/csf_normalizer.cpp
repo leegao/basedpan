@@ -1,6 +1,9 @@
 #include "panthor2kbase/csf_normalizer.h"
 
 #include <cstring>
+#include <deque>
+#include <set>
+#include <utility>
 
 namespace panthor2kbase {
 
@@ -16,6 +19,7 @@ constexpr uint64_t kOpLoadMultiple = 0x14ULL;
 constexpr uint64_t kOpStoreMultiple = 0x15ULL;
 constexpr uint64_t kOpBranch = 0x16ULL;
 constexpr uint64_t kOpCall = 0x20ULL;
+constexpr uint64_t kOpJump = 0x21ULL;
 constexpr uint64_t kOpFlushCache2 = 0x24ULL;
 constexpr uint64_t kOpSyncAdd32 = 0x25ULL;
 constexpr uint64_t kOpSyncSet32 = 0x26ULL;
@@ -35,6 +39,9 @@ constexpr uint64_t kHeapOpModeShift = 32ULL;
 constexpr uint64_t kHeapOpModeMask = 0x7ULL << kHeapOpModeShift;
 constexpr uint64_t kHeapOpVtStart = 0ULL;
 constexpr uint64_t kWaitMaskField = 0xffffULL << 16;
+
+constexpr uint32_t kMaxCallDepth = 8U;
+constexpr size_t kMaxVisitedChunks = 64U;
 
 inline bool isSyncAddOrSet(uint64_t op) {
   return op == kOpSyncAdd32 || op == kOpSyncSet32 || op == kOpSyncAdd64 || op == kOpSyncSet64;
@@ -83,14 +90,21 @@ void normalizeCsStream(uint64_t *stream, size_t size_bytes, bool is_initial_subm
 
   const uint32_t count = static_cast<uint32_t>(size_bytes / sizeof(uint64_t));
   st.total_insns = count;
+  st.chunks_visited = 1U;
 
   for (uint32_t i = 0; i < count; ++i) {
     uint64_t insn = stream[i];
     const uint64_t op = (insn >> 56) & 0xffULL;
 
-    if (is_initial_submit && i == 0 && op == kOpMove48) {
-      st.extracted_subq_ctx_reg = static_cast<uint8_t>((insn >> 48) & 0xffU);
-      st.extracted_subq_ctx_va = insn & 0xffffffffffffULL;
+    if (op == kOpMove48) {
+      const uint8_t dst = static_cast<uint8_t>((insn >> 48) & 0xffU);
+      if (dst == 90U && st.extracted_subq_ctx_va == 0ULL) {
+        st.extracted_subq_ctx_reg = dst;
+        st.extracted_subq_ctx_va = insn & 0xffffffffffffULL;
+      } else if (is_initial_submit && i == 0 && st.extracted_subq_ctx_va == 0ULL) {
+        st.extracted_subq_ctx_reg = dst;
+        st.extracted_subq_ctx_va = insn & 0xffffffffffffULL;
+      }
     }
 
     // Pass 1: Elide finish_cs non-atomic LOAD_MULTIPLE on queue->syncobjs (+8/+24/+40)
@@ -179,6 +193,98 @@ void normalizeCsStream(uint64_t *stream, size_t size_bytes, bool is_initial_subm
   if (out_stats) *out_stats = st;
 }
 
+void normalizeCsStreamWorklist(uint64_t root_va, size_t root_size, bool is_initial_submit,
+                               const CsNormOptions &opts, CsResolveVaFn resolve_fn,
+                               void *resolve_ud, CsChunkVisitorFn post_visitor, void *visitor_ud,
+                               CsNormStats *out_stats) {
+  CsNormStats total{};
+  if (!resolve_fn || root_va == 0ULL || root_size < sizeof(uint64_t)) {
+    if (out_stats) *out_stats = total;
+    return;
+  }
+
+  struct WorkItem {
+    uint64_t va;
+    size_t size;
+    uint32_t depth;
+  };
+
+  std::deque<WorkItem> queue;
+  std::set<std::pair<uint64_t, size_t>> visited;
+  queue.push_back(WorkItem{root_va, root_size, 0U});
+  visited.insert({root_va, root_size});
+
+  while (!queue.empty()) {
+    WorkItem item = queue.front();
+    queue.pop_front();
+
+    auto *chunk_cpu = static_cast<uint64_t *>(resolve_fn(item.va, item.size, resolve_ud));
+    if (!chunk_cpu) continue;
+
+    /* Discover transitive CALL (0x20) / JUMP (0x21) targets BEFORE any VA alpha-renaming
+     * in post_visitor, tracking constant MOVE48 / MOVE32 register values. */
+    const size_t count = item.size / sizeof(uint64_t);
+    uint32_t regs[96] = {0};
+    bool reg_valid[96] = {false};
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t insn = chunk_cpu[i];
+      const uint64_t op = (insn >> 56) & 0xffULL;
+      if (op == kOpMove48) {
+        const uint8_t dst = static_cast<uint8_t>((insn >> 48) & 0xffU);
+        if (dst + 1U < 96U) {
+          const uint64_t imm48 = insn & 0xffffffffffffULL;
+          regs[dst] = static_cast<uint32_t>(imm48 & 0xffffffffULL);
+          regs[dst + 1U] = static_cast<uint32_t>((imm48 >> 32) & 0xffffULL);
+          reg_valid[dst] = true;
+          reg_valid[dst + 1U] = true;
+        }
+      } else if (op == kOpMove32) {
+        const uint8_t dst = static_cast<uint8_t>((insn >> 48) & 0xffU);
+        if (dst < 96U) {
+          regs[dst] = static_cast<uint32_t>(insn & 0xffffffffULL);
+          reg_valid[dst] = true;
+        }
+      } else if ((op == kOpCall || op == kOpJump) && item.depth < kMaxCallDepth &&
+                 visited.size() < kMaxVisitedChunks) {
+        const uint8_t addr_r = static_cast<uint8_t>((insn >> 40) & 0xffU);
+        const uint8_t size_r = static_cast<uint8_t>((insn >> 32) & 0xffU);
+        if (addr_r + 1U < 96U && size_r < 96U && reg_valid[addr_r] && reg_valid[addr_r + 1U] &&
+            reg_valid[size_r]) {
+          const uint64_t target_va =
+              static_cast<uint64_t>(regs[addr_r]) | (static_cast<uint64_t>(regs[addr_r + 1U]) << 32);
+          const size_t target_sz = static_cast<size_t>(regs[size_r]);
+          if (target_va != 0ULL && target_sz >= sizeof(uint64_t) && target_sz <= (4U << 20)) {
+            if (visited.insert({target_va, target_sz}).second) {
+              queue.push_back(WorkItem{target_va, target_sz, item.depth + 1U});
+            }
+          }
+        }
+      }
+    }
+
+    CsNormStats chunk_st{};
+    normalizeCsStream(chunk_cpu, item.size, is_initial_submit && item.depth == 0U, opts, &chunk_st);
+    total.total_insns += chunk_st.total_insns;
+    total.chunks_visited += 1U;
+    total.sync_scope_upgrades += chunk_st.sync_scope_upgrades;
+    total.deferred_sync_waits += chunk_st.deferred_sync_waits;
+    total.heap_op_rewrites += chunk_st.heap_op_rewrites;
+    total.finish_frag_clears += chunk_st.finish_frag_clears;
+    total.move32_to_move48_fixes += chunk_st.move32_to_move48_fixes;
+    total.finish_cs_load_elisions += chunk_st.finish_cs_load_elisions;
+    if (item.depth == 0U && chunk_st.extracted_subq_ctx_va != 0ULL) {
+      total.extracted_subq_ctx_va = chunk_st.extracted_subq_ctx_va;
+      total.extracted_subq_ctx_reg = chunk_st.extracted_subq_ctx_reg;
+    }
+
+    if (post_visitor) {
+      post_visitor(item.va, chunk_cpu, item.size, item.depth, visitor_ud);
+    }
+  }
+
+  if (out_stats) *out_stats = total;
+}
+
 size_t emitKbaseRingSlot(uint64_t *slot_out, size_t max_qwords, uint64_t subq_ctx_va,
                          uint64_t tiler_heap_ctx_va, uint64_t stream_va, uint32_t stream_size,
                          uint64_t seqno_gpu_va, uint16_t all_sb_mask, bool use_system_sync_scope) {
@@ -189,8 +295,9 @@ size_t emitKbaseRingSlot(uint64_t *slot_out, size_t max_qwords, uint64_t subq_ct
     slot_out[idx++] = encMove48(90U, subq_ctx_va);
   }
   if (tiler_heap_ctx_va != 0ULL) {
-    slot_out[idx++] = encMove48(66U, tiler_heap_ctx_va);
-    slot_out[idx++] = encHeapSet(66U);
+    /* Use ring-slot scratch pair r76:r77 so we never clobber PanVK's r66:r67 scratch regs. */
+    slot_out[idx++] = encMove48(76U, tiler_heap_ctx_va);
+    slot_out[idx++] = encHeapSet(76U);
   }
 
   // Invoke the submitted indirect command stream via CALL [r68], r70.

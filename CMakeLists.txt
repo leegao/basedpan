@@ -31,9 +31,15 @@ add_custom_command(
   COMMENT "Extracting C++20 operational translator from spec/semantics_dsl.py"
 )
 
-add_library(panthor2kbase_output_trace STATIC src/equiv/output_trace.cpp)
+add_library(panthor2kbase_output_trace STATIC
+  src/equiv/output_trace.cpp
+  src/equiv/valhall_desc.cpp
+)
 target_include_directories(panthor2kbase_output_trace PUBLIC include)
-target_include_directories(panthor2kbase_output_trace PRIVATE ${LIBDRM_INCLUDE_DIRS})
+target_include_directories(panthor2kbase_output_trace PRIVATE
+  ${LIBDRM_INCLUDE_DIRS}
+  "${CMAKE_SOURCE_DIR}/src/csf_emu"
+)
 target_compile_options(panthor2kbase_output_trace PRIVATE -Wall -Wextra)
 
 add_library(panthor_emu SHARED
@@ -51,6 +57,7 @@ target_compile_options(panthor_emu PRIVATE -Wall -Wextra)
 
 add_library(panthor2kbase_adapter STATIC
   src/adapter/csf_normalizer.cpp
+  src/adapter/va_mapper.cpp
   src/adapter/panthor_adapter.cpp
   "${GEN_CPP}"
 )
@@ -73,6 +80,7 @@ target_include_directories(panthor_preload PRIVATE
   "${PANTHOR_UAPI_DIR}"
   "${LIBDRM_INCLUDE_DIRS}"
   "${CMAKE_SOURCE_DIR}/include/bionic_runtime"
+  "${CMAKE_SOURCE_DIR}/src/csf_emu"
 )
 target_link_libraries(panthor_preload PRIVATE panthor_emu panthor2kbase_adapter dl)
 target_compile_options(panthor_preload PRIVATE -Wall -Wextra)
@@ -134,6 +142,58 @@ if(VULKAN_LIB AND VULKAN_INCLUDE_DIR)
   set_tests_properties(panvk_zero_overlay_path2_kbase_adapter PROPERTIES
     ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=kbase_adapter;PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1;PANTHOR_KBASE_STUB_SO=${KBASE_STUB_SO};PANTHOR_KBASE_PROFILE=husky_r54p1_v1_38;VK_ICD_FILENAMES=${PANFROST_ICD_JSON}"
   )
+
+  # M3: Real unmodified libvulkan_panfrost.so compute dispatch + Z3 equivalence
+  add_executable(test_panvk_compute_equiv tests/test_panvk_compute_equiv.cpp)
+  target_include_directories(test_panvk_compute_equiv PRIVATE "${VULKAN_INCLUDE_DIR}")
+  target_link_libraries(test_panvk_compute_equiv PRIVATE "${VULKAN_LIB}")
+  target_compile_options(test_panvk_compute_equiv PRIVATE -Wall -Wextra)
+
+  add_test(NAME panvk_compute_path1_panthor_emu COMMAND test_panvk_compute_equiv)
+  set_tests_properties(panvk_compute_path1_panthor_emu PROPERTIES
+    ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=panthor_emu;PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1;PANTHOR_TRACE_OUT=${CMAKE_BINARY_DIR}/traces/panvk_compute_panthor.jsonl;VK_ICD_FILENAMES=${PANFROST_ICD_JSON}"
+  )
+
+  foreach(PROF mt6878_r44p1_v1_21 gs201_r47p0_v1_24 husky_r54p1_v1_38)
+    add_test(NAME panvk_compute_path2_${PROF} COMMAND test_panvk_compute_equiv)
+    set_tests_properties(panvk_compute_path2_${PROF} PROPERTIES
+      ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=kbase_adapter;PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1;PANTHOR_KBASE_STUB_SO=${KBASE_STUB_SO};PANTHOR_KBASE_PROFILE=${PROF};PANTHOR_TRACE_OUT=${CMAKE_BINARY_DIR}/traces/panvk_compute_kbase_${PROF}.jsonl;VK_ICD_FILENAMES=${PANFROST_ICD_JSON}"
+    )
+    add_test(NAME z3_panvk_compute_${PROF}
+      COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/check_equiv.py"
+        --panthor-trace "${CMAKE_BINARY_DIR}/traces/panvk_compute_panthor.jsonl"
+        --kbase-trace "${CMAKE_BINARY_DIR}/traces/panvk_compute_kbase_${PROF}.jsonl"
+    )
+    set_tests_properties(z3_panvk_compute_${PROF} PROPERTIES
+      DEPENDS "panvk_compute_path1_panthor_emu;panvk_compute_path2_${PROF}"
+    )
+  endforeach()
+
+  # M4: Real unmodified libvulkan_panfrost.so offscreen triangle render (RUN_IDVS + RUN_FRAGMENT) + Z3 equivalence
+  add_executable(test_panvk_graphics_equiv tests/test_panvk_graphics_equiv.cpp)
+  target_include_directories(test_panvk_graphics_equiv PRIVATE "${VULKAN_INCLUDE_DIR}")
+  target_link_libraries(test_panvk_graphics_equiv PRIVATE "${VULKAN_LIB}")
+  target_compile_options(test_panvk_graphics_equiv PRIVATE -Wall -Wextra)
+
+  add_test(NAME panvk_graphics_path1_panthor_emu COMMAND test_panvk_graphics_equiv)
+  set_tests_properties(panvk_graphics_path1_panthor_emu PROPERTIES
+    ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=panthor_emu;PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1;PANTHOR_TRACE_OUT=${CMAKE_BINARY_DIR}/traces/panvk_graphics_panthor.jsonl;VK_ICD_FILENAMES=${PANFROST_ICD_JSON}"
+  )
+
+  foreach(PROF mt6878_r44p1_v1_21 gs201_r47p0_v1_24 husky_r54p1_v1_38)
+    add_test(NAME panvk_graphics_path2_${PROF} COMMAND test_panvk_graphics_equiv)
+    set_tests_properties(panvk_graphics_path2_${PROF} PROPERTIES
+      ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_preload>;PANTHOR_PRELOAD_MODE=kbase_adapter;PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1;PANTHOR_KBASE_STUB_SO=${KBASE_STUB_SO};PANTHOR_KBASE_PROFILE=${PROF};PANTHOR_TRACE_OUT=${CMAKE_BINARY_DIR}/traces/panvk_graphics_kbase_${PROF}.jsonl;VK_ICD_FILENAMES=${PANFROST_ICD_JSON}"
+    )
+    add_test(NAME z3_panvk_graphics_${PROF}
+      COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/check_equiv.py"
+        --panthor-trace "${CMAKE_BINARY_DIR}/traces/panvk_graphics_panthor.jsonl"
+        --kbase-trace "${CMAKE_BINARY_DIR}/traces/panvk_graphics_kbase_${PROF}.jsonl"
+    )
+    set_tests_properties(z3_panvk_graphics_${PROF} PROPERTIES
+      DEPENDS "panvk_graphics_path1_panthor_emu;panvk_graphics_path2_${PROF}"
+    )
+  endforeach()
 endif()
 
 foreach(PROF mt6878_r44p1_v1_21 gs201_r47p0_v1_24 husky_r54p1_v1_38)
@@ -160,4 +220,19 @@ target_link_libraries(test_audit_remediations PRIVATE panthor_emu panthor2kbase_
 target_compile_options(test_audit_remediations PRIVATE -Wall -Wextra)
 add_test(NAME audit_remediations_g01_g25
   COMMAND test_audit_remediations "${KBASE_STUB_SO}"
+)
+
+add_executable(test_abi_parity_and_stress tests/test_abi_parity_and_stress.cpp)
+target_include_directories(test_abi_parity_and_stress PRIVATE
+  "${CMAKE_SOURCE_DIR}/include"
+  "${GEN_DIR}"
+  "${PANTHOR_UAPI_DIR}"
+  "${LIBDRM_INCLUDE_DIRS}"
+  "${CMAKE_SOURCE_DIR}/include/bionic_runtime"
+  "${CMAKE_SOURCE_DIR}/include/mali_kbase_abi"
+)
+target_link_libraries(test_abi_parity_and_stress PRIVATE panthor_emu panthor2kbase_adapter dl pthread)
+target_compile_options(test_abi_parity_and_stress PRIVATE -Wall -Wextra)
+add_test(NAME abi_parity_and_mt_stress
+  COMMAND test_abi_parity_and_stress "${KBASE_STUB_SO}"
 )

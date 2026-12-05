@@ -30,6 +30,14 @@ class PanthorToKbaseAdapter {
   void *mmapDrm(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
   int munmapDrm(void *addr, size_t len);
 
+  /**
+   * Checks whether `addr` belongs to an adapter-managed BO or USER_MMIO mapping.
+   * If managed, applies the SAME_VA munmap guard, writes the POSIX return code to
+   * `*out_rc`, and returns `true`. If unmanaged, returns `false` so `LD_PRELOAD`
+   * can pass the call through to real `munmap()` without leaking non-BO memory.
+   */
+  bool tryMunmapDrm(void *addr, size_t len, int *out_rc);
+
   const TargetConfig &config() const { return cfg_; }
   uint64_t totalKbaseIoctls() const;
   uint64_t totalCsfSyncUpgrades() const;
@@ -38,6 +46,11 @@ class PanthorToKbaseAdapter {
   uint64_t execFixedBiasCount() const;
   uint32_t distinctVmMaliFdCount() const;
   uint64_t lastUserIoInsertOffset() const;
+  uint64_t memAliasCalls() const;
+  uint64_t memCommitCalls() const;
+  uint64_t probedCoherencyFeatures() const;
+  uint64_t transitiveChunksNormalized() const;
+  uint32_t openVirtualFdCount() const;
 
  private:
   struct Impl;

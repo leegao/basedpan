@@ -1,5 +1,7 @@
 #include "panthor2kbase/output_trace.h"
 
+#include <sys/stat.h>
+
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -167,6 +169,13 @@ void output_trace_record_kcpu(OutputTraceRecorder *rec, uint8_t kcpu_id, uint32_
 
 int output_trace_flush_jsonl(const OutputTraceRecorder *rec, const char *file_path) {
   if (!rec || !file_path) return -1;
+  std::string fp_str(file_path);
+  for (size_t pos = 1; pos < fp_str.size(); ++pos) {
+    if (fp_str[pos] == '/') {
+      std::string dir = fp_str.substr(0, pos);
+      ::mkdir(dir.c_str(), 0755);
+    }
+  }
   std::FILE *fp = std::fopen(file_path, "w");
   if (!fp) return -1;
   std::lock_guard<std::mutex> lk(rec->mu);

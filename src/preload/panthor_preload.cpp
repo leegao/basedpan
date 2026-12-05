@@ -16,9 +16,14 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <atomic>
+#include <string>
 #include <unordered_set>
 
+#include "lifted_csffw.h"
 #include "mali_kbase_backend_abi.h"
+#include "panthor2kbase/output_trace.h"
+#include "panthor2kbase/valhall_desc.h"
 #include "panthor2kbase/panthor_adapter.h"
 #include "panthor2kbase/panthor_backend_abi.h"
 #include "panthor2kbase_spec_gen.hpp"
@@ -94,21 +99,67 @@ RealSyms &realSyms() {
   return syms;
 }
 
+struct KbasePreloadHookCtx {
+  OutputTraceRecorder *rec = nullptr;
+  std::atomic<uint64_t> seq{0};
+};
+
+bool kbaseReadMemCb(uint64_t gpu_va, void *dst, size_t len, void *ud) {
+  auto *st = static_cast<const struct csffw_emu_state *>(ud);
+  if (!st || !st->translate_va_fn || !dst || len == 0U) return false;
+  const void *src = st->translate_va_fn(gpu_va, len, st->translate_va_user);
+  if (!src) return false;
+  std::memcpy(dst, src, len);
+  return true;
+}
+
+void kbasePreloadGpuRunHook(struct csffw_emu_state *st, const MaliCsfGpuRunInfo *info, void *ud) {
+  auto *ctx = static_cast<KbasePreloadHookCtx *>(ud);
+  if (!ctx || !ctx->rec || !info) return;
+  OutputShaderDispatchRecord rec{};
+  valhall_populate_dispatch_record(st, info, kbaseReadMemCb, st, ++ctx->seq, 1U, 0U, &rec);
+  output_trace_record_dispatch(ctx->rec, &rec);
+}
+
 struct BackendHolder {
   std::once_flag init_once;
   PreloadMode mode = PreloadMode::kPanthorEmu;
   const PanthorBackendOps *panthor_ops = nullptr;
   void *kbase_dl = nullptr;
+  OutputTraceRecorder *trace_rec = nullptr;
+  std::string trace_out_path;
+  KbasePreloadHookCtx kbase_hook_ctx{};
+  void (*kbase_set_hook)(MaliCsfGpuRunHookFn, void *) = nullptr;
   std::unique_ptr<panthor2kbase::PanthorToKbaseAdapter> adapter;
 
   std::mutex synth_mu;
   std::unordered_set<void *> synthetic_devices;
   std::unordered_set<void *> synthetic_versions;
 
+  ~BackendHolder() {
+    ReentryGuard guard;
+    if (kbase_set_hook) kbase_set_hook(nullptr, nullptr);
+    if (panthor_ops && panthor_ops->attach_trace_recorder) {
+      panthor_ops->attach_trace_recorder(nullptr);
+    }
+    if (trace_rec && !trace_out_path.empty()) {
+      output_trace_flush_jsonl(trace_rec, trace_out_path.c_str());
+    }
+    adapter.reset();
+    if (trace_rec) {
+      output_trace_destroy(trace_rec);
+      trace_rec = nullptr;
+    }
+  }
+
   void ensureInit() {
     std::call_once(init_once, [this]() {
       ReentryGuard guard;
       panthor_ops = panthor_emu_default_ops();
+      const char *trace_env = std::getenv("PANTHOR_TRACE_OUT");
+      if (trace_env && trace_env[0]) {
+        trace_out_path = trace_env;
+      }
       const char *mode_env = std::getenv("PANTHOR_PRELOAD_MODE");
       if (mode_env && std::strcmp(mode_env, "kbase_adapter") == 0) {
         mode = PreloadMode::kKbaseAdapter;
@@ -119,13 +170,25 @@ struct BackendHolder {
         kbase_dl = dlopen(stub_path, RTLD_NOW | RTLD_LOCAL);
         if (kbase_dl) {
           using GetOpsFn = const MaliKbaseBackendOps *(*)();
+          using SetHookFn = void (*)(MaliCsfGpuRunHookFn, void *);
           auto get_ops = reinterpret_cast<GetOpsFn>(dlsym(kbase_dl, "mali_kbase_backend_default_ops"));
+          kbase_set_hook = reinterpret_cast<SetHookFn>(dlsym(kbase_dl, "mali_kbase_stub_rt_set_gpu_run_hook"));
           const char *prof_env = std::getenv("PANTHOR_KBASE_PROFILE");
           const char *prof_name = (prof_env && prof_env[0]) ? prof_env : "husky_r54p1_v1_38";
           const panthor2kbase::TargetConfig *cfg = panthor2kbase::gen::lookupBuiltinProfile(prof_name);
           if (get_ops && cfg) {
-            adapter = std::make_unique<panthor2kbase::PanthorToKbaseAdapter>(*cfg, get_ops(), nullptr);
+            if (!trace_out_path.empty()) {
+              trace_rec = output_trace_create("path2_panthor2kbase", prof_name);
+              kbase_hook_ctx.rec = trace_rec;
+              if (kbase_set_hook) kbase_set_hook(kbasePreloadGpuRunHook, &kbase_hook_ctx);
+            }
+            adapter = std::make_unique<panthor2kbase::PanthorToKbaseAdapter>(*cfg, get_ops(), trace_rec);
           }
+        }
+      } else {
+        if (!trace_out_path.empty() && panthor_ops && panthor_ops->attach_trace_recorder) {
+          trace_rec = output_trace_create("path1_panthor_emu", panthor_ops->backend_name);
+          panthor_ops->attach_trace_recorder(trace_rec);
         }
       }
     });
@@ -424,7 +487,10 @@ int munmap(void *addr, size_t length) {
   auto &b = backend();
   if (b.mode == PreloadMode::kKbaseAdapter && b.adapter) {
     ReentryGuard guard;
-    return b.adapter->munmapDrm(addr, length);
+    int rc = 0;
+    if (b.adapter->tryMunmapDrm(addr, length, &rc)) {
+      return rc;
+    }
   }
   return r.munmap_fn(addr, length);
 }
