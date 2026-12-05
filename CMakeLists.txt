@@ -11,7 +11,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBDRM REQUIRED libdrm)
 
-# Extract from predownloaded/mali_kbase_emu.tar.xz
+# Extract from predownloaded/mali_kbase_emu_prebuilt_x86_64.zip
 set(KBASE_STUB_SO "third_party/prebuilts/mali_kbase_emu/libmali_kbase_emu_stub.so" CACHE FILEPATH "")
 
 set(GEN_DIR "${CMAKE_BINARY_DIR}/generated")
